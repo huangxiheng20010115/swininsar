@@ -18,13 +18,12 @@ def calculate_derivative_variance(images, k):
     kernel_y = np.array([[1], [-1]])  # y方向的差分核
     # 批量处理
     batch_size = images.shape[0]
-    phase_derivative_variances = np.zeros(batch_size)
+    original_dtype = images.dtype
+    phase_derivative_variances = np.zeros(batch_size, dtype=np.float32)
 
     for i in range(batch_size):
         image = images[i]
-        # 如果图像是 float16，将其转换为 float32
-        original_dtype = image.dtype
-        if original_dtype == np.float16:
+        if image.dtype == np.float16:
             image = image.astype(np.float32)
         # 计算 x 和 y 方向的相位变化率
         delta_x = convolve(image, kernel_x, mode='constant', cval=0.0)
@@ -40,9 +39,9 @@ def calculate_derivative_variance(images, k):
 
         # 计算相位导数变化值
         phase_derivative_variances[i] = np.sqrt(np.mean(variance_x + variance_y))
-    # 如果原始数据是 float16，将结果转换回 float16
-        if original_dtype == np.float16:
-            phase_derivative_variances = phase_derivative_variances.astype(np.float16)
+
+    if original_dtype == np.float16:
+        phase_derivative_variances = phase_derivative_variances.astype(np.float16)
 
     return phase_derivative_variances
 
@@ -63,13 +62,12 @@ def calculate_phase_derivative_variance(images, k):
     kernel_y = np.array([[1], [-1]])  # y方向的差分核
     # 批量处理
     batch_size = images.shape[0]
-    phase_derivative_variances = np.zeros(batch_size)
+    original_dtype = images.dtype
+    phase_derivative_variances = np.zeros(batch_size, dtype=np.float32)
 
     for i in range(batch_size):
         image = images[i]
-        # 如果图像是 float16，将其转换为 float32
-        original_dtype = image.dtype
-        if original_dtype == np.float16:
+        if image.dtype == np.float16:
             image = image.astype(np.float32)
         # 计算 x 和 y 方向的相位变化率
         delta_x = convolve(image, kernel_x, mode='constant', cval=0.0)
@@ -89,9 +87,9 @@ def calculate_phase_derivative_variance(images, k):
 
         # 计算相位导数变化值
         phase_derivative_variances[i] = np.sqrt(np.mean(variance_x + variance_y))
-    # 如果原始数据是 float16，将结果转换回 float16
-        if original_dtype == np.float16:
-            phase_derivative_variances = phase_derivative_variances.astype(np.float16)
+
+    if original_dtype == np.float16:
+        phase_derivative_variances = phase_derivative_variances.astype(np.float16)
 
     return phase_derivative_variances
 
@@ -179,7 +177,7 @@ def compute_residue_points(phase_matrices):
         positive_residue_counts[i] = np.count_nonzero(c > 0)
         negative_residue_counts[i] = np.count_nonzero(c < 0)
 
-    return residue_counts
+    return residue_counts, positive_residue_counts, negative_residue_counts
 
 
 def compute_residue_points1(phase_matrices):
