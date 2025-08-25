@@ -19,7 +19,9 @@ from tqdm import tqdm
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
 
-from dataset.dataset import InsarDataset, transform
+
+from dataset.dataset import InsarDataset, train_transform, test_transform
+
 from models.network_swinirnew2 import SwinIRrc
 from models.utils import save_image_comparison
 from tools import (
@@ -55,6 +57,9 @@ class Options:
     early_stop_patience: int = 10
     fixed_noise_dir: str = "fixed_noises_o"
 
+    noise_repeats: int = 3
+
+
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -76,6 +81,8 @@ def parse_args() -> Options:
     parser.add_argument("--model_dir", type=str, default=Options.model_dir)
     parser.add_argument("--early_stop_patience", type=int, default=Options.early_stop_patience)
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
+    parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
+
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -106,7 +113,10 @@ def create_dataloaders(opt: Options):
             mode="train",
             noise_sigma_mean=0,
             noise_sigma_std=1,
-            transform=transform,
+
+            transform=train_transform,
+            num_noises=opt.noise_repeats,
+
         )
         train_loader = DataLoader(
             train_dataset,
@@ -122,8 +132,11 @@ def create_dataloaders(opt: Options):
             mode="val",
             noise_sigma_mean=0,
             noise_sigma_std=1,
-            transform=transform,
+
+            transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
+            num_noises=opt.noise_repeats,
+
         )
         val_loader = DataLoader(
             val_dataset,
@@ -139,8 +152,11 @@ def create_dataloaders(opt: Options):
             mode="test",
             noise_sigma_mean=0,
             noise_sigma_std=1,
-            transform=transform,
+
+            transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
+            num_noises=opt.noise_repeats,
+
         )
         test_loader = DataLoader(
             test_dataset,
