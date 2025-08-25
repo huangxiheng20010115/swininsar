@@ -19,7 +19,6 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
-
 from dataset.dataset import InsarDataset, train_transform, test_transform
 from models.network_swinirnew2 import SwinIRrc
 from models.utils import save_image_comparison
@@ -56,7 +55,6 @@ class Options:
     early_stop_patience: int = 10
     fixed_noise_dir: str = "fixed_noises_o"
     noise_repeats: int = 3
-
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -109,6 +107,7 @@ def create_dataloaders(opt: Options):
             mode="train",
             noise_sigma_mean=0,
             noise_sigma_std=1,
+
             transform=train_transform,
             num_noises=opt.noise_repeats,
         )
@@ -129,6 +128,7 @@ def create_dataloaders(opt: Options):
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
+
         )
         val_loader = DataLoader(
             val_dataset,
@@ -207,6 +207,7 @@ class CustomLoss(nn.Module):
         self.register_buffer("kernel_y", kernel_y)
         self.register_buffer("pc_kernel", pc_kernel)
 
+
     def forward(self, outputs: torch.Tensor, targets: torch.Tensor):
         phase_diff = torch.angle(torch.exp(1j * (outputs - targets)))
         mse_loss = torch.mean(phase_diff ** 2)
@@ -262,6 +263,7 @@ class CustomLoss(nn.Module):
         counts = (c != 0).float().sum(dim=(1, 2))
         num_pixels = phase.shape[1] * phase.shape[2]
         return (counts / num_pixels).mean()
+
 
 
 # -----------------------------------------------------------------------------
