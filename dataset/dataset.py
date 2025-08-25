@@ -1,26 +1,27 @@
 import os
-import numpy as np
-from torch.utils.data import Dataset
-from PIL import Image
 import random
+
+import numpy as np
+from PIL import Image
+from torch.utils.data import Dataset
 from torchvision import transforms
-from scipy.ndimage import gaussian_filter
-
-import os
-import numpy as np
-from torch.utils.data import Dataset
-from PIL import Image
-import torch
-
-import os
-import numpy as np
-from torch.utils.data import Dataset
-from PIL import Image
+import torchvision.transforms.functional as TF
 import torch
 
 class InsarDataset(Dataset):
-    def __init__(self, root_dir, mode='train', noise_sigma_mean=0, noise_sigma_std=0.2, 
-                 local_noise_scale=5, transform=None, fixed_noise_dir="fixed_noises", noise_mode='anisotropic', use_fixed_noise=True):
+    def __init__(
+        self,
+        root_dir,
+        mode="train",
+        noise_sigma_mean=0,
+        noise_sigma_std=0.2,
+        local_noise_scale=5,
+        transform=None,
+        fixed_noise_dir="fixed_noises",
+        noise_mode="anisotropic",
+        use_fixed_noise=True,
+        num_noises: int = 3,
+    ):
         self.root_dir = os.path.abspath(root_dir)
         self.mode = mode  # train / val / test
         self.transform = transform
@@ -28,14 +29,19 @@ class InsarDataset(Dataset):
         self.noise_sigma_std = noise_sigma_std
         self.local_noise_scale = local_noise_scale
         self.noise_mode = noise_mode
+        self.num_noises = num_noises
 
         # **获取所有图像路径**
         self.image_paths = sorted(
-            [os.path.join(root_dir, f) for f in os.listdir(root_dir) if f.lower().endswith(('.tif', '.tiff'))],
-            key=lambda x: os.path.basename(x)
+            [
+                os.path.join(root_dir, f)
+                for f in os.listdir(root_dir)
+                if f.lower().endswith((".tif", ".tiff"))
+            ],
+            key=lambda x: os.path.basename(x),
         )
 
-        if use_fixed_noise:
+        if self.mode in ["val", "test"] and use_fixed_noise:
             self.fixed_noise_dir = os.path.abspath(f"{fixed_noise_dir}/{mode}")
             os.makedirs(self.fixed_noise_dir, exist_ok=True)
             print(f"📂 Loading fixed noise maps from: {self.fixed_noise_dir}")
@@ -44,11 +50,10 @@ class InsarDataset(Dataset):
             self.fixed_noise_dir = None
             self.fixed_noises = None
 
-    def generate_fixed_noise(self, clean_phase, idx=None, mode='anisotropic'):
-        """生成噪声图：训练时为随机，验证/测试固定（可复现）"""
-        if self.mode in ['val', 'test'] and idx is not None:
-            np.random.seed(42 + idx)
-            random.seed(42 + idx)
+    def generate_fixed_noise(self, clean_phase, idx, mode="anisotropic"):
+        """生成固定噪声图, idx 用于设置随机种子以确保可复现."""
+        np.random.seed(42 + idx)
+        random.seed(42 + idx)
 
         scale_param = 1.0
         magnitude = np.random.rayleigh(scale_param, clean_phase.shape)
@@ -123,36 +128,48 @@ class InsarDataset(Dataset):
         return np.angle(noisy_complex_number)
 
     def load_fixed_noises(self):
-        """从磁盘加载固定噪声，如果不存在，则生成并存储"""
+        """从磁盘加载固定噪声，如果不存在，则生成并存储。
+
+        每个原始图像会生成 ``num_noises`` 份噪声, 最终返回的列表长度为
+        ``len(image_paths) * num_noises``，顺序为 [img1_noise1, img1_noise2, ...].
+        """
         fixed_noises = []
-        for i, img_path in enumerate(self.image_paths):
+        for img_idx, img_path in enumerate(self.image_paths):
             base_name = os.path.splitext(os.path.basename(img_path))[0]
-            noise_filename = f"{base_name}_noise.npy"
-            noise_path = os.path.join(self.fixed_noise_dir, noise_filename)
+            img = Image.open(img_path)
+            clean_phase = np.array(img).astype(np.float32)
 
-            if os.path.exists(noise_path):
-                noisy_phase = np.load(noise_path)
-            else:
-                print(f"⚠️ Noise not found for {img_path}, generating new noise...")
-                img = Image.open(img_path)
-                clean_phase = np.array(img).astype(np.float32)
-                noisy_phase = self.generate_fixed_noise(clean_phase, idx=i, mode=self.noise_mode)  # 生成固定噪声
-                np.save(noise_path, noisy_phase)  # 保存到磁盘
-                print(f"✅ Saved fixed noise to: {noise_path}")
+            for n_idx in range(self.num_noises):
+                noise_filename = f"{base_name}_noise_{n_idx}.npy"
+                noise_path = os.path.join(self.fixed_noise_dir, noise_filename)
 
-            fixed_noises.append(noisy_phase)
+                if os.path.exists(noise_path):
+                    noisy_phase = np.load(noise_path)
+                else:
+                    print(
+                        f"⚠️ Noise not found for {img_path} ({n_idx}), generating new noise..."
+                    )
+                    unique_idx = img_idx * self.num_noises + n_idx
+                    noisy_phase = self.generate_fixed_noise(
+                        clean_phase, idx=unique_idx, mode=self.noise_mode
+                    )
+                    np.save(noise_path, noisy_phase)
+                    print(f"✅ Saved fixed noise to: {noise_path}")
+
+                fixed_noises.append(noisy_phase)
 
         return fixed_noises
 
     def __len__(self):
-        return len(self.image_paths)
+        return len(self.image_paths) * self.num_noises
 
     def __getitem__(self, idx):
-        image_path = self.image_paths[idx]
+        image_idx = idx // self.num_noises
+        image_path = self.image_paths[image_idx]
         image = Image.open(image_path)
         clean_phase = np.array(image).astype(np.float32)
 
-        if self.mode == 'train':
+        if self.mode == "train":
             noisy_phase = self.generate_random_noise(clean_phase)
         else:
             noisy_phase = self.fixed_noises[idx]
@@ -190,9 +207,6 @@ def apply_anisotropic_gaussian(mask, sigma_x, sigma_y, angle):
     gaussian = np.exp(-((x_rot / sigma_x) ** 2 + (y_rot / sigma_y) ** 2) / 2)
     return gaussian / gaussian.max()  # 归一化到 [0, 1]
 
-# 数据预处理
-import torchvision.transforms.functional as TF
-
 class RandomFixedRotation:
     def __init__(self, angles=[0, 90, 180, 270]):
         self.angles = angles
@@ -217,5 +231,8 @@ train_transform = transforms.Compose([
 
 # 验证/测试用的固定变换（不包含随机增强）
 test_transform = transforms.Compose([
-    transforms.ToTensor()
+    transforms.ToTensor(),
 ])
+
+# 默认导出的 transform 与旧脚本保持兼容
+transform = train_transform
