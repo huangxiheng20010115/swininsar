@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.amp import GradScaler, autocast
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import OneCycleLR
@@ -18,10 +19,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
-
-
 from dataset.dataset import InsarDataset, train_transform, test_transform
-
 from models.network_swinirnew2 import SwinIRrc
 from models.utils import save_image_comparison
 from tools import (
@@ -56,10 +54,7 @@ class Options:
     model_dir: str = "savemodel"
     early_stop_patience: int = 10
     fixed_noise_dir: str = "fixed_noises_o"
-
     noise_repeats: int = 3
-
-
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -82,7 +77,6 @@ def parse_args() -> Options:
     parser.add_argument("--early_stop_patience", type=int, default=Options.early_stop_patience)
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
-
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -116,7 +110,6 @@ def create_dataloaders(opt: Options):
 
             transform=train_transform,
             num_noises=opt.noise_repeats,
-
         )
         train_loader = DataLoader(
             train_dataset,
@@ -132,7 +125,6 @@ def create_dataloaders(opt: Options):
             mode="val",
             noise_sigma_mean=0,
             noise_sigma_std=1,
-
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
@@ -152,11 +144,9 @@ def create_dataloaders(opt: Options):
             mode="test",
             noise_sigma_mean=0,
             noise_sigma_std=1,
-
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
-
         )
         test_loader = DataLoader(
             test_dataset,
@@ -209,35 +199,23 @@ class CustomLoss(nn.Module):
         self.gamma = gamma
         self.delta = delta
 
+        # Convolution kernels pre-registered for efficiency
+        kernel_x = torch.tensor([[1, -1]], dtype=torch.float32).view(1, 1, 1, 2)
+        kernel_y = torch.tensor([[1], [-1]], dtype=torch.float32).view(1, 1, 2, 1)
+        pc_kernel = torch.ones((1, 1, k_val, k_val), dtype=torch.float32)
+        self.register_buffer("kernel_x", kernel_x)
+        self.register_buffer("kernel_y", kernel_y)
+        self.register_buffer("pc_kernel", pc_kernel)
+
+
     def forward(self, outputs: torch.Tensor, targets: torch.Tensor):
         phase_diff = torch.angle(torch.exp(1j * (outputs - targets)))
         mse_loss = torch.mean(phase_diff ** 2)
 
-        outputs_np = outputs.detach().cpu().numpy()
-        pd_variance_sum = 0.0
-        pseudo_sum = 0.0
-        residue_sum = 0.0
-        for i in range(outputs_np.shape[0]):
-            pd_variance_sum += np.mean(
-                calculate_phase_derivative_variance(outputs_np[i], self.k_val)
-            )
-            pseudo_sum += np.mean(
-                calculate_pseudocoherence(outputs_np[i], self.k_val)
-            )
-            residue_sum += compute_residue_points(outputs_np[i]) / (
-                outputs_np[i].shape[1] * outputs_np[i].shape[2]
-            )
-
-        batch_size = outputs_np.shape[0]
-        pd_loss = torch.tensor(
-            pd_variance_sum / batch_size, dtype=torch.float32, device=outputs.device
-        )
-        pseudo_loss = torch.tensor(
-            pseudo_sum / batch_size, dtype=torch.float32, device=outputs.device
-        )
-        res_loss = torch.tensor(
-            residue_sum / batch_size, dtype=torch.float32, device=outputs.device
-        )
+        with torch.no_grad():
+            pd_loss = self._phase_derivative_variance(outputs)
+            pseudo_loss = self._pseudocoherence(outputs)
+            res_loss = self._residue_ratio(outputs)
 
         total_loss = (
             self.alpha * mse_loss
@@ -247,6 +225,45 @@ class CustomLoss(nn.Module):
         )
 
         return total_loss, mse_loss, res_loss, pd_loss, pseudo_loss
+
+    # ------------------------------------------------------------------
+    # Metric helpers (no gradient needed)
+    # ------------------------------------------------------------------
+    def _phase_derivative_variance(self, img: torch.Tensor) -> torch.Tensor:
+        """Average phase derivative variance over batch."""
+        x = img.detach()
+        delta_x = F.conv2d(x, self.kernel_x, padding=(0, 1))
+        delta_y = F.conv2d(x, self.kernel_y, padding=(1, 0))
+        delta_x = torch.angle(torch.exp(1j * delta_x))
+        delta_y = torch.angle(torch.exp(1j * delta_y))
+        mean_dx = delta_x.mean(dim=(2, 3), keepdim=True)
+        mean_dy = delta_y.mean(dim=(2, 3), keepdim=True)
+        var_x = (delta_x - mean_dx) ** 2
+        var_y = (delta_y - mean_dy) ** 2
+        pd = torch.sqrt((var_x + var_y).mean(dim=(2, 3)))
+        return pd.mean()
+
+    def _pseudocoherence(self, img: torch.Tensor) -> torch.Tensor:
+        """Average pseudocoherence over batch."""
+        x = img.detach()
+        sin_sum = F.conv2d(torch.sin(x), self.pc_kernel, padding=self.k_val // 2)
+        cos_sum = F.conv2d(torch.cos(x), self.pc_kernel, padding=self.k_val // 2)
+        pseudo = torch.sqrt(sin_sum**2 + cos_sum**2) / (self.k_val ** 2)
+        return pseudo.mean()
+
+    def _residue_ratio(self, img: torch.Tensor) -> torch.Tensor:
+        """Average residue count normalized by pixel count."""
+        phase = img.detach().squeeze(1)
+        delta1 = torch.angle(torch.exp(1j * (phase[:, :-1, 1:] - phase[:, :-1, :-1])))
+        delta2 = torch.angle(torch.exp(1j * (phase[:, 1:, 1:] - phase[:, :-1, 1:])))
+        delta3 = torch.angle(torch.exp(1j * (phase[:, 1:, :-1] - phase[:, 1:, 1:])))
+        delta4 = torch.angle(torch.exp(1j * (phase[:, :-1, :-1] - phase[:, 1:, :-1])))
+        c = delta1 + delta2 + delta3 + delta4
+        c = torch.where(c.abs() < 1e-6, torch.zeros_like(c), c)
+        counts = (c != 0).float().sum(dim=(1, 2))
+        num_pixels = phase.shape[1] * phase.shape[2]
+        return (counts / num_pixels).mean()
+
 
 
 # -----------------------------------------------------------------------------
