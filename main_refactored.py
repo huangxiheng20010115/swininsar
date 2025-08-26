@@ -83,18 +83,22 @@ def parse_args() -> Options:
 
 def get_free_gpu() -> int:
     """Return the index of the GPU with the most free memory."""
-    pynvml.nvmlInit()
-    device_count = pynvml.nvmlDeviceGetCount()
-    min_usage = float("inf")
-    selected_device = 0
-    for i in range(device_count):
-        handle = pynvml.nvmlDeviceGetHandleByIndex(i)
-        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-        if info.used < min_usage:
-            min_usage = info.used
-            selected_device = i
-    pynvml.nvmlShutdown()
-    return selected_device
+    try:
+        pynvml.nvmlInit()
+        device_count = pynvml.nvmlDeviceGetCount()
+        min_usage = float("inf")
+        selected_device = 0
+        for i in range(device_count):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            if info.used < min_usage:
+                min_usage = info.used
+                selected_device = i
+        pynvml.nvmlShutdown()
+        return selected_device
+    except Exception:
+        # Fallback to device 0 if NVML is unavailable
+        return 0
 
 
 def create_dataloaders(opt: Options):
@@ -274,6 +278,7 @@ def train_one_epoch(
     loader: DataLoader,
     criterion: CustomLoss,
     optimizer: AdamW,
+    scheduler: OneCycleLR | None,
     scaler: GradScaler,
     device: torch.device,
 ) -> dict:
@@ -288,6 +293,8 @@ def train_one_epoch(
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
+        if scheduler is not None:
+            scheduler.step()
         total["loss"] += loss.item()
         total["mse"] += mse.item()
         total["res"] += res.item()
@@ -398,10 +405,9 @@ def main() -> None:
     if opt.mode in {"train", "both"}:
         for epoch in range(opt.nEpochs):
             train_metrics = train_one_epoch(
-                model, train_loader, criterion, optimizer, scaler, device
+                model, train_loader, criterion, optimizer, scheduler, scaler, device
             )
             val_metrics = evaluate(model, val_loader, criterion, device)
-            scheduler.step()
 
             writer.add_scalar("Loss/train", train_metrics["loss"], epoch)
             writer.add_scalar("Loss/val", val_metrics["loss"], epoch)
