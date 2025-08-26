@@ -327,58 +327,28 @@ class CustomLoss(nn.Module):
         self.delta = delta
 
     def forward(self, outputs, targets):
-        # MSE 损失
-
         phase_diff = torch.angle(torch.exp(1j * (outputs - targets)))
         mse_loss = torch.mean(phase_diff ** 2)
 
-        # mse_loss = 1 - torch.mean(torch.cos(outputs - targets))
+        with torch.no_grad():
+            detached = outputs.detach()
+            b, _, h, w = detached.shape
+            num_pixels = h * w
+            res_loss = compute_residue_points(detached) / num_pixels
+            pd_loss = calculate_phase_derivative_variance(detached, self.k_val)
+            pseudo_loss = calculate_pseudocoherence(detached, self.k_val)
 
-        # wrapped_diff = torch.remainder(outputs - targets + np.pi, 2 * np.pi) - np.pi
-        # mse_loss = torch.mean(wrapped_diff ** 2)
+        res_loss = res_loss.mean()
+        pd_loss = pd_loss.mean()
+        pseudo_loss = pseudo_loss.mean()
 
-        # complex_diff = torch.exp(1j * outputs) - torch.exp(1j * targets)
-        # mse_loss = torch.mean(torch.abs(complex_diff) ** 2)
-
-        # mse_loss = self.mse_loss(outputs, targets)
-
-
-
-        # 转换到 NumPy 格式以便于计算驻留点和相位特性
-        outputs_np = outputs.detach().cpu().numpy()
-
-        # 初始化各损失项
-        pd_variance_sum = 0.0
-        pseudo_sum = 0.0
-        residue_sum = 0.0
-        batch_size = outputs_np.shape[0]
-
-        for i in range(batch_size):
-            _, height, width = outputs_np[i].shape  # 获取图像的高度和宽度
-            num_pixels = height * width          # 图像像素总数
-            # 计算驻留点损失
-            residue_sum += compute_residue_points(outputs_np[i]) / num_pixels
-
-            # 计算相位导数方差损失
-            pd_variance_sum += np.mean(calculate_phase_derivative_variance(outputs_np[i], self.k_val))
-
-            # 计算伪相干性损失
-            pseudo_sum += np.mean(calculate_pseudocoherence(outputs_np[i], self.k_val))
-
-        # 转为 PyTorch 张量
-        res_loss = torch.tensor(residue_sum / batch_size, dtype=torch.float32, device=outputs.device)
-        pd_loss = torch.tensor(pd_variance_sum / batch_size, dtype=torch.float32, device=outputs.device)
-        pseudo_loss = torch.tensor(pseudo_sum / batch_size, dtype=torch.float32, device=outputs.device)
-
-        # 组合总损失
         total_loss = (
             self.alpha * mse_loss +
             self.beta * pd_loss +
-            self.gamma * (1 - pseudo_loss) +  # 伪相干性越高，损失越低
-            self.delta * res_loss             # 驻留点损失
+            self.gamma * (1 - pseudo_loss) +
+            self.delta * res_loss
         )
 
-        # 输出各损失项以便于调试和监控
         return total_loss, mse_loss, res_loss, pd_loss, pseudo_loss
 
 #--------------------------------------------------------------------------------------------------------------
@@ -560,9 +530,9 @@ if opt.mode in ['test', 'both']:
     start_time = time.time()
 
     # 新增三个指标的累积变量
-    total_pd_variance = 0.0
-    total_pseudocoherence = 0.0
-    total_residue_count = 0.0
+    total_pd_variance = torch.tensor(0.0, device=device)
+    total_pseudocoherence = torch.tensor(0.0, device=device)
+    total_residue_count = torch.tensor(0.0, device=device)
 
     os.makedirs("test_results", exist_ok=True)
 
@@ -570,37 +540,31 @@ if opt.mode in ['test', 'both']:
         total_rmse = 0.0  # 用于累积RMSE
         test_loader_tqdm = tqdm(test_loader, desc="Testing", unit="batch")
         
+        num_images = 0
         for i, (clean_phase, noisy_phase) in enumerate(test_loader_tqdm):
             clean_phase, noisy_phase = clean_phase.to(device), noisy_phase.to(device)
             outputs = model(noisy_phase)
             loss, _, _, _, _ = criterion(outputs, clean_phase)
             test_loss += loss.item()
- 
-            # 转换到numpy用于指标计算
+
             clean_np = clean_phase.squeeze().cpu().numpy()
             output_np = outputs.squeeze().cpu().numpy()
- 
-            # 计算PSNR和SSIM
-            data_range = 2*np.pi
+
+            data_range = 2 * np.pi
             psnr_val = psnr(clean_np, output_np, data_range=data_range)
             ssim_val = ssim(clean_np, output_np, data_range=data_range)
             total_psnr += psnr_val
             total_ssim += ssim_val
- 
-            # 计算RMSE
-            rmse_val = np.sqrt(np.mean((clean_np - output_np)**2))
+
+            rmse_val = np.sqrt(np.mean((clean_np - output_np) ** 2))
             total_rmse += rmse_val
- 
-            # 计算额外的相位指标（示例使用 output_np）
-            k_val = 3  # 根据需求选择合适的窗口大小
-            pd_variance_val = calculate_phase_derivative_variance(output_np, k_val)
-            total_pd_variance += pd_variance_val
- 
-            pseudocoherence_val = calculate_pseudocoherence(output_np, k_val)
-            total_pseudocoherence += pseudocoherence_val
- 
-            residue_count = compute_residue_points(output_np)
-            total_residue_count += residue_count
+
+            k_val = 3
+            det_out = outputs.detach()
+            total_pd_variance += calculate_phase_derivative_variance(det_out, k_val).sum()
+            total_pseudocoherence += calculate_pseudocoherence(det_out, k_val).sum()
+            total_residue_count += compute_residue_points(det_out).sum()
+            num_images += clean_phase.size(0)
  
             # 更新进度条信息
             test_loader_tqdm.set_postfix(PSNR=psnr_val, SSIM=ssim_val, RMSE=rmse_val)
@@ -614,9 +578,9 @@ if opt.mode in ['test', 'both']:
     avg_ssim = total_ssim / len(test_loader)
     avg_rmse = total_rmse / len(test_loader)
  
-    avg_pd_variance = np.mean(total_pd_variance) / len(test_loader)
-    avg_pseudocoherence = np.mean(total_pseudocoherence) / len(test_loader)
-    avg_residue_count = np.mean(total_residue_count) / len(test_loader)
+    avg_pd_variance = (total_pd_variance / num_images).item()
+    avg_pseudocoherence = (total_pseudocoherence / num_images).item()
+    avg_residue_count = (total_residue_count / num_images).item()
  
     # 计算推理耗时
     total_time = time.time() - start_time
