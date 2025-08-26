@@ -560,45 +560,6 @@ class PatchEmbed(nn.Module):
             x = self.norm(x)
         return x
 
-    # def forward(self, x):
-    #     B, C, H, W = x.shape
-        
-    #     # 行优先展平（全行）
-    #     row_flat = x.flatten(2).transpose(1,2)  # [B, H*W, C]
-        
-    #     # 列优先展平（全列）
-    #     col_flat = x.permute(0,1,3,2).flatten(2).transpose(1,2)  # [B, H*W, C]
-        
-    #     # 拼接延长序列长度
-    #     x = torch.cat([row_flat, col_flat], dim=1)  # [B, 2*H*W, C]
-        
-    #     if self.norm: x = self.norm(x)
-    #     return x
-
-    # def forward(self, x):
-    #     """
-    #     输入尺寸: (B, C, H, W)
-    #     输出尺寸: (B, H*W, D)
-    #     """
-    #     B, C, H, W = x.shape
-        
-    #     # 奇数行处理（行优先）
-    #     row_first = x[:, :, 1::2, :]  # 选取奇数行索引
-    #     row_first = row_first.permute(0, 2, 3, 1)  # (B, H//2, W, C)
-    #     row_first = row_first.reshape(B, -1, row_first.shape[-1])  # (B, (H//2)*W, C)
-        
-    #     # 偶数行处理（列优先）
-    #     col_first = x[:, :, ::2, :]   # 选取偶数行索引
-    #     col_first = col_first.permute(0, 3, 2, 1)  # (B, W, H//2, C) 
-    #     col_first = col_first.reshape(B, -1, col_first.shape[-1])  # (B, W*(H//2), C)
-        
-    #     # 拼接两种特征
-    #     x = torch.cat([row_first, col_first], dim=1)  # (B, H*W, C)
-        
-    #     if self.norm:
-    #         x = self.norm(x)
-    #     return x
-
     def flops(self):
         flops = 0
         H, W = self.img_size
