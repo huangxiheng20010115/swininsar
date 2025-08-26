@@ -405,6 +405,8 @@ def main() -> None:
 
     if opt.mode in {"train", "both"}:
         for epoch in range(opt.nEpochs):
+            if hasattr(train_loader.dataset, "refresh_epoch_noise"):
+                train_loader.dataset.refresh_epoch_noise()
             train_metrics = train_one_epoch(
                 model, train_loader, criterion, optimizer, scheduler, scaler, device
             )

@@ -50,6 +50,13 @@ class InsarDataset(Dataset):
             self.fixed_noise_dir = None
             self.fixed_noises = None
 
+        # For training we regenerate noise maps each epoch
+        if self.mode == "train":
+            self.current_noises = []
+            self.refresh_epoch_noise()
+        else:
+            self.current_noises = None
+
     def generate_fixed_noise(self, clean_phase, idx, mode="anisotropic"):
         """生成固定噪声图, idx 用于设置随机种子以确保可复现."""
         np.random.seed(42 + idx)
@@ -127,6 +134,17 @@ class InsarDataset(Dataset):
         noisy_complex_number = real_part + 1j * imag_part
         return np.angle(noisy_complex_number)
 
+    def refresh_epoch_noise(self):
+        """Regenerate a fresh set of noisy phases for training each epoch."""
+        if self.mode != "train":
+            return
+        self.current_noises = []
+        for img_path in self.image_paths:
+            img = Image.open(img_path)
+            clean_phase = np.array(img).astype(np.float32)
+            for _ in range(self.num_noises):
+                self.current_noises.append(self.generate_random_noise(clean_phase))
+
     def load_fixed_noises(self):
         """从磁盘加载固定噪声，如果不存在，则生成并存储。
 
@@ -170,7 +188,7 @@ class InsarDataset(Dataset):
         clean_phase = np.array(image).astype(np.float32)
 
         if self.mode == "train":
-            noisy_phase = self.generate_random_noise(clean_phase)
+            noisy_phase = self.current_noises[idx]
         else:
             noisy_phase = self.fixed_noises[idx]
 
