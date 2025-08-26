@@ -20,7 +20,7 @@ from tqdm import tqdm
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
 from dataset.dataset import InsarDataset, train_transform, test_transform
-from models.network_swinirnew2 import SwinIRrc
+from models.network_swinir import SwinIR
 from models.utils import save_image_comparison
 from tools import (
     calculate_phase_derivative_variance,
@@ -160,8 +160,8 @@ def create_dataloaders(opt: Options):
 
 
 def build_model(device: torch.device) -> nn.Module:
-    """Instantiate the SwinIRrc model used in mainv3."""
-    model = SwinIRrc(
+    """Instantiate the original SwinIR model."""
+    model = SwinIR(
         upscale=1,
         in_chans=1,
         img_size=64,
@@ -339,7 +339,7 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
             total_res += compute_residue_points(out_np)
 
             if i < 10:
-                save_image_comparison(clean, noisy, outputs, i, "SwinIRrc")
+                save_image_comparison(clean, noisy, outputs, i, "SwinIR")
 
     num = len(loader)
     avg_loss = total_loss / num
@@ -389,7 +389,7 @@ def main() -> None:
         anneal_strategy="cos",
     )
     scaler = GradScaler()
-    writer = SummaryWriter(f"runs/{'SwinIRrc'}")
+    writer = SummaryWriter(f"runs/{'SwinIR'}")
     os.makedirs(opt.model_dir, exist_ok=True)
 
     best_val = float("inf")
