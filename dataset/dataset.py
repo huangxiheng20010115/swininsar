@@ -1,12 +1,13 @@
 import os
 import random
+import math
 
 import numpy as np
 from PIL import Image
 from torch.utils.data import Dataset
-from torchvision import transforms
-import torchvision.transforms.functional as TF
 import torch
+
+from models.phase_utils import phase_to_cossin, rotate_phase
 
 class InsarDataset(Dataset):
     def __init__(
@@ -16,7 +17,6 @@ class InsarDataset(Dataset):
         noise_sigma_mean=0,
         noise_sigma_std=0.2,
         local_noise_scale=5,
-        transform=None,
         fixed_noise_dir="fixed_noises",
         noise_mode="anisotropic",
         use_fixed_noise=True,
@@ -24,7 +24,6 @@ class InsarDataset(Dataset):
     ):
         self.root_dir = os.path.abspath(root_dir)
         self.mode = mode  # train / val / test
-        self.transform = transform
         self.noise_sigma_mean = noise_sigma_mean
         self.noise_sigma_std = noise_sigma_std
         self.local_noise_scale = local_noise_scale
@@ -192,11 +191,25 @@ class InsarDataset(Dataset):
         else:
             noisy_phase = self.fixed_noises[idx]
 
-        if self.transform:
-            clean_phase = self.transform(clean_phase)
-            noisy_phase = self.transform(noisy_phase)
+        clean = phase_to_cossin(torch.from_numpy(clean_phase))
+        noisy = phase_to_cossin(torch.from_numpy(noisy_phase))
 
-        return clean_phase.float(), noisy_phase.float()  # (1, H, W)
+        if self.mode == "train":
+            if random.random() < 0.5:
+                clean = torch.flip(clean, [1])
+                noisy = torch.flip(noisy, [1])
+            if random.random() < 0.5:
+                clean = torch.flip(clean, [2])
+                noisy = torch.flip(noisy, [2])
+            k = random.randint(0, 3)
+            clean = torch.rot90(clean, k, [1, 2])
+            noisy = torch.rot90(noisy, k, [1, 2])
+            delta = random.uniform(-math.pi, math.pi)
+            clean = rotate_phase(clean, delta)
+            noisy = rotate_phase(noisy, delta)
+
+        assert clean.shape[0] == 2 and noisy.shape[0] == 2, "Expected [2,H,W] tensors"
+        return clean.float(), noisy.float()
 
 
 def apply_anisotropic_gaussian(mask, sigma_x, sigma_y, angle):
@@ -231,26 +244,9 @@ class RandomFixedRotation:
 
     def __call__(self, img):
         angle = random.choice(self.angles)
-        return TF.rotate(img, angle, expand=False)
+        return img.rot90(angle // 90, [0, 1])
 
 
-# # 训练用的随机增强
-# train_transform = transforms.Compose([
-#     transforms.ToTensor(),
-#     RandomFixedRotation(),
-#     transforms.RandomHorizontalFlip(),
-#     transforms.RandomVerticalFlip(),
-# ])
-
-# 训练用的随机增强
-train_transform = transforms.Compose([
-    transforms.ToTensor(),
-])
-
-# 验证/测试用的固定变换（不包含随机增强）
-test_transform = transforms.Compose([
-    transforms.ToTensor(),
-])
-
-# 默认导出的 transform 与旧脚本保持兼容
+# placeholders kept for compatibility
+train_transform = test_transform = None
 transform = train_transform

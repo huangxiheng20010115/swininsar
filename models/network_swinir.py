@@ -726,7 +726,7 @@ class SwinIR(nn.Module):
         resi_connection: The convolutional block before residual connection. '1conv'/'3conv'
     """
 
-    def __init__(self, img_size=64, patch_size=1, in_chans=3, out_chans=1,
+    def __init__(self, img_size=64, patch_size=1, in_chans=2, out_chans=2,
                  embed_dim=96, depths=[6, 6, 6, 6], num_heads=[6, 6, 6, 6],
                  window_size=7, mlp_ratio=4., qkv_bias=True, qk_scale=None,
                  drop_rate=0., attn_drop_rate=0., drop_path_rate=0.1,
@@ -742,7 +742,7 @@ class SwinIR(nn.Module):
             rgb_mean = (0.4488, 0.4371, 0.4040)
             self.mean = torch.Tensor(rgb_mean).view(1, 3, 1, 1)
         else:
-            self.mean = torch.zeros(1, 1, 1, 1)
+            self.mean = torch.zeros(1, num_in_ch, 1, 1)
         self.upscale = upscale
         self.upsampler = upsampler
         self.window_size = window_size
@@ -975,6 +975,9 @@ class SwinIR(nn.Module):
 
         return x
     def forward(self, x):
+        assert x.shape[1] == self.conv_first.in_channels, (
+            f"Input channel mismatch: expected {self.conv_first.in_channels}, got {x.shape[1]}"
+        )
         H, W = x.shape[2:]
         x = self.check_image_size(x)
         
