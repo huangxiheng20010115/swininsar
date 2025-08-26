@@ -216,10 +216,9 @@ class CustomLoss(nn.Module):
         phase_diff = torch.angle(torch.exp(1j * (outputs - targets)))
         mse_loss = torch.mean(phase_diff ** 2)
 
-        with torch.no_grad():
-            pd_loss = self._phase_derivative_variance(outputs)
-            pseudo_loss = self._pseudocoherence(outputs)
-            res_loss = self._residue_ratio(outputs)
+        pd_loss = self._phase_derivative_variance(outputs)
+        pseudo_loss = self._pseudocoherence(outputs)
+        res_loss = self._residue_ratio(outputs)
 
         total_loss = (
             self.alpha * mse_loss
@@ -231,11 +230,11 @@ class CustomLoss(nn.Module):
         return total_loss, mse_loss, res_loss, pd_loss, pseudo_loss
 
     # ------------------------------------------------------------------
-    # Metric helpers (no gradient needed)
+    # Metric helpers
     # ------------------------------------------------------------------
     def _phase_derivative_variance(self, img: torch.Tensor) -> torch.Tensor:
         """Average phase derivative variance over batch."""
-        x = img.detach()
+        x = img
         delta_x = F.conv2d(x, self.kernel_x, padding=(0, 1))
         delta_y = F.conv2d(x, self.kernel_y, padding=(1, 0))
         delta_x = torch.angle(torch.exp(1j * delta_x))
@@ -249,7 +248,7 @@ class CustomLoss(nn.Module):
 
     def _pseudocoherence(self, img: torch.Tensor) -> torch.Tensor:
         """Average pseudocoherence over batch."""
-        x = img.detach()
+        x = img
         sin_sum = F.conv2d(torch.sin(x), self.pc_kernel, padding=self.k_val // 2)
         cos_sum = F.conv2d(torch.cos(x), self.pc_kernel, padding=self.k_val // 2)
         pseudo = torch.sqrt(sin_sum**2 + cos_sum**2) / (self.k_val ** 2)
@@ -257,7 +256,7 @@ class CustomLoss(nn.Module):
 
     def _residue_ratio(self, img: torch.Tensor) -> torch.Tensor:
         """Average residue count normalized by pixel count."""
-        phase = img.detach().squeeze(1)
+        phase = img.squeeze(1)
         delta1 = torch.angle(torch.exp(1j * (phase[:, :-1, 1:] - phase[:, :-1, :-1])))
         delta2 = torch.angle(torch.exp(1j * (phase[:, 1:, 1:] - phase[:, :-1, 1:])))
         delta3 = torch.angle(torch.exp(1j * (phase[:, 1:, :-1] - phase[:, 1:, 1:])))
@@ -291,6 +290,8 @@ def train_one_epoch(
             outputs = model(noisy)
             loss, mse, res, pd, pseudo = criterion(outputs, clean)
         scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         scaler.step(optimizer)
         scaler.update()
         if scheduler is not None:
