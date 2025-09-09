@@ -10,24 +10,18 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.amp import GradScaler, autocast
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import OneCycleLR
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-from skimage.metrics import peak_signal_noise_ratio as psnr
-from skimage.metrics import structural_similarity as ssim
+from skimage import metrics
+import importlib.util
 from dataset.dataset import InsarDataset, train_transform, test_transform
 from models.network_swinir import SwinIR
+from models.network_dncnn import DnCNN
 from models.utils import save_image_comparison
-from tools import (
-    calculate_phase_derivative_variance,
-    calculate_pseudocoherence,
-    compute_residue_points,
-)
-
 import pynvml
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -39,22 +33,24 @@ warnings.filterwarnings("ignore", category=UserWarning)
 # -----------------------------------------------------------------------------
 @dataclass
 class Options:
-    mode: str = "train"
-    traindata_dir: str = "data/clean/train"
-    valdata_dir: str = "data/clean/val"
-    testdata_dir: str = "data/clean/test"
-    threads: int = 8
-    batchSize: int = 8
+    mode: str = "both"
+    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"
+    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"
+    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"
+    threads: int = 32
+    batchSize: int = 32
     testBatchSize: int = 1
     valBatchSize: int = 1
-    nEpochs: int = 20
+    nEpochs: int = 5
     lr: float = 1e-3
     seed: int = 123
     save_interval: int = 1
     model_dir: str = "savemodel"
     early_stop_patience: int = 10
-    fixed_noise_dir: str = "fixed_noises_o"
-    noise_repeats: int = 3
+    fixed_noise_dir: str = "fixed_noises_datan"
+    noise_repeats: int = 1
+    model_type: str = "swinir"  # choices: 'swinir', 'monet'
+    noise_mode: str = "uniform"  # choices: 'anisotropic', 'uniform'
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -77,6 +73,8 @@ def parse_args() -> Options:
     parser.add_argument("--early_stop_patience", type=int, default=Options.early_stop_patience)
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
+    parser.add_argument("--model_type", choices=["swinir", "monet", "dncnn"], default=Options.model_type)
+    parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -111,9 +109,9 @@ def create_dataloaders(opt: Options):
             mode="train",
             noise_sigma_mean=0,
             noise_sigma_std=1,
-
             transform=train_transform,
             num_noises=opt.noise_repeats,
+            noise_mode=opt.noise_mode,
         )
         train_loader = DataLoader(
             train_dataset,
@@ -132,6 +130,7 @@ def create_dataloaders(opt: Options):
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
+            noise_mode=opt.noise_mode,
 
         )
         val_loader = DataLoader(
@@ -151,6 +150,7 @@ def create_dataloaders(opt: Options):
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
+            noise_mode=opt.noise_mode,
         )
         test_loader = DataLoader(
             test_dataset,
@@ -163,23 +163,46 @@ def create_dataloaders(opt: Options):
     return train_loader, val_loader, test_loader
 
 
-def build_model(device: torch.device) -> nn.Module:
-    """Instantiate the original SwinIR model."""
-    model = SwinIR(
-        upscale=1,
-        in_chans=1,
-        img_size=64,
-        window_size=8,
-        img_range=1,
-        depths=[6, 6, 6, 6],
-        embed_dim=48,
-        num_heads=[6, 6, 6, 6],
-        mlp_ratio=2,
-        upsampler="",
-        resi_connection="1conv",
-        use_checkpoint=True,
-    )
-    return model.to(device)
+def build_model(device: torch.device, model_type: str) -> nn.Module:
+    """Build model by type."""
+    if model_type == "swinir":
+        model = SwinIR(
+            upscale=1,
+            in_chans=1,
+            img_size=64,
+            window_size=8,
+            img_range=1,
+            depths=[6, 6, 6, 6],
+            embed_dim=48,
+            num_heads=[6, 6, 6, 6],
+            mlp_ratio=2,
+            upsampler="",
+            resi_connection="1conv",
+            use_checkpoint=True,
+        )
+        return model.to(device)
+    elif model_type == "dncnn":
+        model = DnCNN(in_nc=1, out_nc=1, nc=64, nb=17, act_mode='L')
+        return model.to(device)
+    elif model_type == "monet":
+        # 使用项目内的 INSAR-MONet 结构文件
+        monet_dir = "/home/huangxiheng/vscode/swininsar/models"
+        model_py = os.path.join(monet_dir, "INSAR-MONet.py")
+        spec = importlib.util.spec_from_file_location("insar_monet_model", model_py)
+        if spec is None or spec.loader is None:
+            raise ImportError("Failed to load INSAR-MONet model.py")
+        monet_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(monet_module)  # type: ignore
+        INSAR_MONet = getattr(monet_module, "Net")
+        model = INSAR_MONet()
+        # 内置固定权重路径（用户给定的模型参数文件）
+        default_monet_weights = "/home/huangxiheng/vscode/swininsar/benchmarkmodel/INSAR-MONet"
+        if os.path.exists(default_monet_weights):
+            state = torch.load(default_monet_weights, map_location=device)
+            model.load_state_dict(state)
+        return model.to(device)
+    else:
+        raise ValueError(f"Unknown model_type: {model_type}")
 
 
 # -----------------------------------------------------------------------------
@@ -203,13 +226,22 @@ class CustomLoss(nn.Module):
         self.gamma = gamma
         self.delta = delta
 
-        # Convolution kernels pre-registered for efficiency
-        kernel_x = torch.tensor([[1, -1]], dtype=torch.float32).view(1, 1, 1, 2)
-        kernel_y = torch.tensor([[1], [-1]], dtype=torch.float32).view(1, 1, 2, 1)
-        pc_kernel = torch.ones((1, 1, k_val, k_val), dtype=torch.float32)
-        self.register_buffer("kernel_x", kernel_x)
-        self.register_buffer("kernel_y", kernel_y)
-        self.register_buffer("pc_kernel", pc_kernel)
+        # Fixed convolution modules for derivatives and local sums
+        self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
+        self.deriv_y = nn.Conv2d(1, 1, kernel_size=(2, 1), padding=(0, 0), bias=False)
+        self.pc_conv = nn.Conv2d(1, 1, kernel_size=(k_val, k_val), padding=k_val // 2, bias=False)
+
+        with torch.no_grad():
+            self.deriv_x.weight.copy_(torch.tensor([[1, -1]], dtype=torch.float32).view(1, 1, 1, 2))
+            self.deriv_y.weight.copy_(torch.tensor([[1], [-1]], dtype=torch.float32).view(1, 1, 2, 1))
+            self.pc_conv.weight.fill_(1.0)
+
+        for param in self.deriv_x.parameters():
+            param.requires_grad = False
+        for param in self.deriv_y.parameters():
+            param.requires_grad = False
+        for param in self.pc_conv.parameters():
+            param.requires_grad = False
 
 
     def forward(self, outputs: torch.Tensor, targets: torch.Tensor):
@@ -235,8 +267,18 @@ class CustomLoss(nn.Module):
     def _phase_derivative_variance(self, img: torch.Tensor) -> torch.Tensor:
         """Average phase derivative variance over batch."""
         x = img
-        delta_x = F.conv2d(x, self.kernel_x, padding=(0, 1))
-        delta_y = F.conv2d(x, self.kernel_y, padding=(1, 0))
+        # Convs are registered submodules; ensure they match input dtype
+        self.deriv_x.weight.data = self.deriv_x.weight.data.to(dtype=x.dtype)
+        self.deriv_y.weight.data = self.deriv_y.weight.data.to(dtype=x.dtype)
+        delta_x = self.deriv_x(x)
+        delta_y = self.deriv_y(x)
+        # Align shapes to common valid region (H-1, W-1)
+        min_h = min(delta_x.shape[2], delta_y.shape[2])
+        min_w = min(delta_x.shape[3], delta_y.shape[3])
+        if delta_x.shape[2] != min_h or delta_x.shape[3] != min_w:
+            delta_x = delta_x[:, :, :min_h, :min_w]
+        if delta_y.shape[2] != min_h or delta_y.shape[3] != min_w:
+            delta_y = delta_y[:, :, :min_h, :min_w]
         delta_x = torch.angle(torch.exp(1j * delta_x))
         delta_y = torch.angle(torch.exp(1j * delta_y))
         mean_dx = delta_x.mean(dim=(2, 3), keepdim=True)
@@ -249,8 +291,10 @@ class CustomLoss(nn.Module):
     def _pseudocoherence(self, img: torch.Tensor) -> torch.Tensor:
         """Average pseudocoherence over batch."""
         x = img
-        sin_sum = F.conv2d(torch.sin(x), self.pc_kernel, padding=self.k_val // 2)
-        cos_sum = F.conv2d(torch.cos(x), self.pc_kernel, padding=self.k_val // 2)
+        # Match dtype
+        self.pc_conv.weight.data = self.pc_conv.weight.data.to(dtype=x.dtype)
+        sin_sum = self.pc_conv(torch.sin(x))
+        cos_sum = self.pc_conv(torch.cos(x))
         pseudo = torch.sqrt(sin_sum**2 + cos_sum**2) / (self.k_val ** 2)
         return pseudo.mean()
 
@@ -333,21 +377,23 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
         for i, (clean, noisy) in enumerate(tqdm(loader, desc="Testing", unit="batch")):
             clean, noisy = clean.to(device), noisy.to(device)
             outputs = model(noisy)
-            loss, _, _, _, _ = criterion(outputs, clean)
+            loss, _, res_t, pd_t, pseudo_t = criterion(outputs, clean)
             total_loss += loss.item()
 
             clean_np = clean.squeeze().cpu().numpy()
             out_np = outputs.squeeze().cpu().numpy()
             data_range = 2 * math.pi
-            total_psnr += psnr(clean_np, out_np, data_range=data_range)
-            total_ssim += ssim(clean_np, out_np, data_range=data_range)
+            total_psnr += metrics.peak_signal_noise_ratio(clean_np, out_np, data_range=data_range)
+            total_ssim += metrics.structural_similarity(clean_np, out_np, data_range=data_range)
             total_rmse += np.sqrt(np.mean((clean_np - out_np) ** 2))
-            total_pd += calculate_phase_derivative_variance(out_np, 3)
-            total_pseudo += calculate_pseudocoherence(out_np, 3)
-            total_res += compute_residue_points(out_np)
+            # 直接复用 CustomLoss 的相位相关指标（已在 GPU 上计算）
+            total_pd += pd_t.item()
+            total_pseudo += pseudo_t.item()
+            total_res += res_t.item()
 
             if i < 10:
-                save_image_comparison(clean, noisy, outputs, i, "SwinIR")
+                model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                save_image_comparison(clean, noisy, outputs, i, model_name_for_save, opt.model_dir)
 
     num = len(loader)
     avg_loss = total_loss / num
@@ -382,11 +428,12 @@ def main() -> None:
     device = torch.device(
         f"cuda:{selected_device}" if torch.cuda.is_available() else "cpu"
     )
-    model = build_model(device)
+    model = build_model(device, opt.model_type)
 
     train_loader, val_loader, test_loader = create_dataloaders(opt)
 
-    criterion = CustomLoss()
+    # For MONet we still use the same evaluation losses; they operate on phase tensors
+    criterion = CustomLoss().to(device)
     optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=1e-4)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
     scheduler = OneCycleLR(
@@ -397,13 +444,25 @@ def main() -> None:
         anneal_strategy="cos",
     )
     scaler = GradScaler()
-    writer = SummaryWriter(f"runs/{'SwinIR'}")
-    os.makedirs(opt.model_dir, exist_ok=True)
+    run_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    writer = SummaryWriter(f"runs/{run_name}")
+    # 按模型名分目录存放权重，避免不同模型互相覆盖
+    ckpt_dir = os.path.join(opt.model_dir, run_name)
+    os.makedirs(ckpt_dir, exist_ok=True)
 
     best_val = float("inf")
     no_improve = 0
 
     if opt.mode in {"train", "both"}:
+        # 若已存在同模型的权重，优先加载以便继续训练
+        resume_path = os.path.join(ckpt_dir, "best_model.pth")
+        if os.path.exists(resume_path):
+            try:
+                state = torch.load(resume_path, map_location=device)
+                model.load_state_dict(state, strict=False)
+                print(f"Resumed weights from: {resume_path}")
+            except Exception as e:
+                print(f"Warning: failed to resume weights: {e}")
         for epoch in range(opt.nEpochs):
             if hasattr(train_loader.dataset, "refresh_epoch_noise"):
                 train_loader.dataset.refresh_epoch_noise()
@@ -412,15 +471,32 @@ def main() -> None:
             )
             val_metrics = evaluate(model, val_loader, criterion, device)
 
+            # Scalars: total loss
             writer.add_scalar("Loss/train", train_metrics["loss"], epoch)
             writer.add_scalar("Loss/val", val_metrics["loss"], epoch)
+            # Scalars: loss components
+            writer.add_scalar("MSE/train", train_metrics["mse"], epoch)
+            writer.add_scalar("PD/train", train_metrics["pd"], epoch)
+            writer.add_scalar("Pseudo/train", train_metrics["pseudo"], epoch)
+            writer.add_scalar("Res/train", train_metrics["res"], epoch)
+            writer.add_scalar("MSE/val", val_metrics["mse"], epoch)
+            writer.add_scalar("PD/val", val_metrics["pd"], epoch)
+            writer.add_scalar("Pseudo/val", val_metrics["pseudo"], epoch)
+            writer.add_scalar("Res/val", val_metrics["res"], epoch)
+            # Console print with detailed breakdown
             print(
-                f"Epoch {epoch+1}/{opt.nEpochs} - TrainLoss: {train_metrics['loss']:.4f} - ValLoss: {val_metrics['loss']:.4f}"
+                (
+                    f"Epoch {epoch+1}/{opt.nEpochs} \n"
+                    f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
+                    f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
+                    f"Val: Loss {val_metrics['loss']:.4f}, MSE {val_metrics['mse']:.4f}, PD {val_metrics['pd']:.4f}, "
+                    f"Pseudo {val_metrics['pseudo']:.4f}, Res {val_metrics['res']:.4f}"
+                )
             )
 
             if val_metrics["loss"] < best_val:
                 best_val = val_metrics["loss"]
-                torch.save(model.state_dict(), os.path.join(opt.model_dir, "best_model.pth"))
+                torch.save(model.state_dict(), os.path.join(ckpt_dir, "best_model.pth"))
                 no_improve = 0
             else:
                 no_improve += 1
@@ -429,7 +505,7 @@ def main() -> None:
                     break
 
     if opt.mode in {"test", "both"}:
-        best_model_path = os.path.join(opt.model_dir, "best_model.pth")
+        best_model_path = os.path.join(ckpt_dir, "best_model.pth")
         if os.path.exists(best_model_path):
             model.load_state_dict(torch.load(best_model_path, map_location=device))
         test(model, test_loader, criterion, device, opt)
