@@ -8,6 +8,7 @@ import warnings
 from dataclasses import dataclass
 
 import numpy as np
+import random
 import torch
 import torch.nn as nn
 from torch.amp import GradScaler, autocast
@@ -39,14 +40,23 @@ class Options:
     testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"
     threads: int = 32
     batchSize: int = 32
-    testBatchSize: int = 1
-    valBatchSize: int = 1
-    nEpochs: int = 5
-    lr: float = 1e-3
+    testBatchSize: int = 8
+    valBatchSize: int = 8
+    nEpochs: int = 20
+    lr: float = 3e-4
+    weight_decay: float = 5e-5
+    w_pix: float = 1.0
+    w_grad: float = 0.5
+    w_pseudo: float = 0.1
+    w_res: float = 0.1
+    k_val: int = 3
+    eval_interval: int = 1  # evaluate every N epochs
+    val_limit: int = 0      # limit number of validation images (0=all)
+    deterministic: bool = False
     seed: int = 123
     save_interval: int = 1
     model_dir: str = "savemodel"
-    early_stop_patience: int = 10
+    early_stop_patience: int = 100
     fixed_noise_dir: str = "fixed_noises_datan"
     noise_repeats: int = 1
     model_type: str = "swinir"  # choices: 'swinir', 'monet'
@@ -67,6 +77,17 @@ def parse_args() -> Options:
     parser.add_argument("--valBatchSize", type=int, default=Options.valBatchSize)
     parser.add_argument("--nEpochs", type=int, default=Options.nEpochs)
     parser.add_argument("--lr", type=float, default=Options.lr)
+    parser.add_argument("--weight_decay", type=float, default=Options.weight_decay)
+    parser.add_argument("--w_pix", type=float, default=Options.w_pix)
+    parser.add_argument("--w_grad", type=float, default=Options.w_grad)
+    parser.add_argument("--w_pseudo", type=float, default=Options.w_pseudo)
+    parser.add_argument("--w_res", type=float, default=Options.w_res)
+    parser.add_argument("--k_val", type=int, default=Options.k_val)
+    parser.add_argument("--eval_interval", type=int, default=Options.eval_interval)
+    parser.add_argument("--val_limit", type=int, default=Options.val_limit,
+                        help="Max number of validation images to evaluate per epoch (0=all)")
+    parser.add_argument("--deterministic", action="store_true", default=Options.deterministic,
+                        help="Enable deterministic cuDNN (slower but reproducible)")
     parser.add_argument("--seed", type=int, default=Options.seed)
     parser.add_argument("--save_interval", type=int, default=Options.save_interval)
     parser.add_argument("--model_dir", type=str, default=Options.model_dir)
@@ -209,22 +230,30 @@ def build_model(device: torch.device, model_type: str) -> nn.Module:
 # Loss Function
 # -----------------------------------------------------------------------------
 class CustomLoss(nn.Module):
-    """Composite loss combining several phase-based metrics."""
+    """Wrap-aware, GT-consistency loss to avoid over-smoothing.
+
+    Returns:
+        total_loss,
+        pixel_charbonnier,
+        residue_ratio_abs (on outputs),
+        phase_derivative_variance_abs (on outputs),
+        pseudocoherence_abs (on outputs)
+    """
 
     def __init__(
         self,
         k_val: int = 3,
-        alpha: float = 1.0,
-        beta: float = 1.0,
-        gamma: float = 1.0,
-        delta: float = 1.0,
+        w_pix: float = 1.0,
+        w_grad: float = 0.5,
+        w_pseudo: float = 0.1,
+        w_res: float = 0.1,
     ) -> None:
         super().__init__()
         self.k_val = k_val
-        self.alpha = alpha
-        self.beta = beta
-        self.gamma = gamma
-        self.delta = delta
+        self.w_pix = w_pix
+        self.w_grad = w_grad
+        self.w_pseudo = w_pseudo
+        self.w_res = w_res
 
         # Fixed convolution modules for derivatives and local sums
         self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
@@ -243,23 +272,62 @@ class CustomLoss(nn.Module):
         for param in self.pc_conv.parameters():
             param.requires_grad = False
 
+    @staticmethod
+    def _wrap(x: torch.Tensor) -> torch.Tensor:
+        return torch.angle(torch.exp(1j * x))
+
+    @staticmethod
+    def _charbonnier(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        return torch.sqrt(x * x + eps)
 
     def forward(self, outputs: torch.Tensor, targets: torch.Tensor):
-        phase_diff = torch.angle(torch.exp(1j * (outputs - targets)))
-        mse_loss = torch.mean(phase_diff ** 2)
+        # Ensure dtype match for internal fixed convs
+        dtype = outputs.dtype
+        self.deriv_x.weight.data = self.deriv_x.weight.data.to(dtype=dtype)
+        self.deriv_y.weight.data = self.deriv_y.weight.data.to(dtype=dtype)
+        self.pc_conv.weight.data = self.pc_conv.weight.data.to(dtype=dtype)
 
-        pd_loss = self._phase_derivative_variance(outputs)
-        pseudo_loss = self._pseudocoherence(outputs)
-        res_loss = self._residue_ratio(outputs)
+        # 1) Pixel-level wrap-aware Charbonnier
+        phase_diff = self._wrap(outputs - targets)
+        pixel = self._charbonnier(phase_diff).mean()
+
+        # 2) Gradient consistency (x and y)
+        dx_o = self._wrap(self.deriv_x(outputs) - self.deriv_x(targets))
+        dy_o = self._wrap(self.deriv_y(outputs) - self.deriv_y(targets))
+        grad = (self._charbonnier(dx_o).mean() + self._charbonnier(dy_o).mean())
+
+        # 3) Pseudocoherence consistency (local coherence gap)
+        sin_o = torch.sin(outputs)
+        cos_o = torch.cos(outputs)
+        sin_t = torch.sin(targets)
+        cos_t = torch.cos(targets)
+        sin_sum_o = self.pc_conv(sin_o)
+        cos_sum_o = self.pc_conv(cos_o)
+        sin_sum_t = self.pc_conv(sin_t)
+        cos_sum_t = self.pc_conv(cos_t)
+        pseudo_o = torch.sqrt(sin_sum_o ** 2 + cos_sum_o ** 2) / (self.k_val ** 2)
+        pseudo_t = torch.sqrt(sin_sum_t ** 2 + cos_sum_t ** 2) / (self.k_val ** 2)
+        pseudo_gap = (pseudo_o - pseudo_t).abs().mean()
+
+        # 4) Residue map consistency (difference of residue maps)
+        res_map_o = self._residue_map(outputs)
+        res_map_t = self._residue_map(targets)
+        res_gap = (res_map_o - res_map_t).abs().mean()
 
         total_loss = (
-            self.alpha * mse_loss
-            + self.beta * pd_loss
-            + self.gamma * (1 - pseudo_loss)
-            + self.delta * res_loss
+            self.w_pix * pixel
+            + self.w_grad * grad
+            + self.w_pseudo * pseudo_gap
+            + self.w_res * res_gap
         )
 
-        return total_loss, mse_loss, res_loss, pd_loss, pseudo_loss
+        # Absolute metrics for reporting
+        pd_abs = self._phase_derivative_variance(outputs)
+        pseudo_abs = self._pseudocoherence(outputs)
+        res_abs = self._residue_ratio(outputs)
+
+        # Keep return order compatible with existing logging
+        return total_loss, pixel, res_abs, pd_abs, pseudo_abs
 
     # ------------------------------------------------------------------
     # Metric helpers
@@ -311,6 +379,17 @@ class CustomLoss(nn.Module):
         num_pixels = phase.shape[1] * phase.shape[2]
         return (counts / num_pixels).mean()
 
+    def _residue_map(self, img: torch.Tensor) -> torch.Tensor:
+        """Binary residue map per pixel (valid interior), float in {0,1}."""
+        phase = img.squeeze(1)
+        delta1 = torch.angle(torch.exp(1j * (phase[:, :-1, 1:] - phase[:, :-1, :-1])))
+        delta2 = torch.angle(torch.exp(1j * (phase[:, 1:, 1:] - phase[:, :-1, 1:])))
+        delta3 = torch.angle(torch.exp(1j * (phase[:, 1:, :-1] - phase[:, 1:, 1:])))
+        delta4 = torch.angle(torch.exp(1j * (phase[:, :-1, :-1] - phase[:, 1:, :-1])))
+        c = delta1 + delta2 + delta3 + delta4
+        c = torch.where(c.abs() < 1e-6, torch.zeros_like(c), c)
+        return (c != 0).float()
+
 
 
 # -----------------------------------------------------------------------------
@@ -350,22 +429,26 @@ def train_one_epoch(
 
 
 def evaluate(
-    model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device
+    model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, limit: int | None = None
 ) -> dict:
     model.eval()
     total = {"loss": 0.0, "mse": 0.0, "res": 0.0, "pd": 0.0, "pseudo": 0.0}
+    total_count = 0
     with torch.no_grad():
         for clean, noisy in tqdm(loader, desc="Evaluating", leave=False):
             clean, noisy = clean.to(device), noisy.to(device)
             outputs = model(noisy)
             loss, mse, res, pd, pseudo = criterion(outputs, clean)
-            total["loss"] += loss.item()
-            total["mse"] += mse.item()
-            total["res"] += res.item()
-            total["pd"] += pd.item()
-            total["pseudo"] += pseudo.item()
-    num = len(loader)
-    return {k: v / num for k, v in total.items()}
+            bsz = clean.size(0)
+            total_count += bsz
+            total["loss"] += loss.item() * bsz
+            total["mse"] += mse.item() * bsz
+            total["res"] += res.item() * bsz
+            total["pd"] += pd.item() * bsz
+            total["pseudo"] += pseudo.item() * bsz
+            if limit is not None and total_count >= limit:
+                break
+    return {k: (v / max(total_count, 1)) for k, v in total.items()}
 
 
 def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, opt: Options) -> None:
@@ -373,39 +456,48 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
     start_time = time.time()
     total_loss = total_psnr = total_ssim = 0.0
     total_rmse = total_pd = total_pseudo = total_res = 0.0
+    total_count = 0
+    saved_count = 0
     with torch.no_grad():
         for i, (clean, noisy) in enumerate(tqdm(loader, desc="Testing", unit="batch")):
             clean, noisy = clean.to(device), noisy.to(device)
             outputs = model(noisy)
             loss, _, res_t, pd_t, pseudo_t = criterion(outputs, clean)
-            total_loss += loss.item()
 
-            clean_np = clean.squeeze().cpu().numpy()
-            out_np = outputs.squeeze().cpu().numpy()
-            data_range = 2 * math.pi
-            total_psnr += metrics.peak_signal_noise_ratio(clean_np, out_np, data_range=data_range)
-            total_ssim += metrics.structural_similarity(clean_np, out_np, data_range=data_range)
-            total_rmse += np.sqrt(np.mean((clean_np - out_np) ** 2))
-            # 直接复用 CustomLoss 的相位相关指标（已在 GPU 上计算）
-            total_pd += pd_t.item()
-            total_pseudo += pseudo_t.item()
-            total_res += res_t.item()
+            bsz = clean.size(0)
+            total_count += bsz
+            total_loss += loss.item() * bsz
+            # Absolute metrics from criterion are batch-averaged; weight by batch size
+            total_pd += pd_t.item() * bsz
+            total_pseudo += pseudo_t.item() * bsz
+            total_res += res_t.item() * bsz
 
-            if i < 10:
-                model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
-                save_image_comparison(clean, noisy, outputs, i, model_name_for_save, opt.model_dir)
+            # Per-sample PSNR/SSIM/RMSE (wrap-aware)
+            for b in range(bsz):
+                clean_np = clean[b, 0].cpu().numpy()
+                out_np = outputs[b, 0].cpu().numpy()
+                data_range = 2 * math.pi
+                total_psnr += metrics.peak_signal_noise_ratio(clean_np, out_np, data_range=data_range)
+                total_ssim += metrics.structural_similarity(clean_np, out_np, data_range=data_range)
+                diff_wrap = np.angle(np.exp(1j * (clean_np - out_np)))
+                total_rmse += np.sqrt(np.mean(diff_wrap ** 2))
 
-    num = len(loader)
-    avg_loss = total_loss / num
-    avg_psnr = total_psnr / num
-    avg_ssim = total_ssim / num
-    avg_rmse = total_rmse / num
-    avg_pd = total_pd / num
-    avg_pseudo = total_pseudo / num
-    avg_res = total_res / num
+                if saved_count < 10:
+                    model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                    save_image_comparison(clean[b:b+1], noisy[b:b+1], outputs[b:b+1], saved_count, model_name_for_save, opt.model_dir)
+                    saved_count += 1
+
+    # Averages per image
+    avg_loss = total_loss / max(total_count, 1)
+    avg_psnr = total_psnr / max(total_count, 1)
+    avg_ssim = total_ssim / max(total_count, 1)
+    avg_rmse = total_rmse / max(total_count, 1)
+    avg_pd = total_pd / max(total_count, 1)
+    avg_pseudo = total_pseudo / max(total_count, 1)
+    avg_res = total_res / max(total_count, 1)
 
     elapsed = time.time() - start_time
-    avg_time = elapsed / num
+    avg_time = elapsed / max(total_count, 1)
 
     print("\n===== Test Metrics =====")
     print(
@@ -422,7 +514,10 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
 # -----------------------------------------------------------------------------
 def main() -> None:
     opt = parse_args()
+    # Global seeding for reproducibility
     torch.manual_seed(opt.seed)
+    np.random.seed(opt.seed)
+    random.seed(opt.seed)
 
     selected_device = get_free_gpu()
     device = torch.device(
@@ -432,9 +527,23 @@ def main() -> None:
 
     train_loader, val_loader, test_loader = create_dataloaders(opt)
 
+    # Determinism controls (may reduce speed)
+    if opt.deterministic:
+        try:
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+        except Exception:
+            pass
+
     # For MONet we still use the same evaluation losses; they operate on phase tensors
-    criterion = CustomLoss().to(device)
-    optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=1e-4)
+    criterion = CustomLoss(
+        k_val=opt.k_val,
+        w_pix=opt.w_pix,
+        w_grad=opt.w_grad,
+        w_pseudo=opt.w_pseudo,
+        w_res=opt.w_res,
+    ).to(device)
+    optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
     scheduler = OneCycleLR(
         optimizer,
@@ -464,45 +573,86 @@ def main() -> None:
             except Exception as e:
                 print(f"Warning: failed to resume weights: {e}")
         for epoch in range(opt.nEpochs):
+            # Per-epoch seed ensures data changes yet stays reproducible
+            epoch_seed = opt.seed + epoch
             if hasattr(train_loader.dataset, "refresh_epoch_noise"):
-                train_loader.dataset.refresh_epoch_noise()
+                train_loader.dataset.refresh_epoch_noise(seed=epoch_seed)
+
+            # Recreate train loader with epoch-seeded RNG so shuffling is reproducible per epoch
+            g = torch.Generator()
+            g.manual_seed(epoch_seed)
+
+            def _seed_worker(worker_id: int):
+                worker_seed = epoch_seed + worker_id
+                np.random.seed(worker_seed)
+                random.seed(worker_seed)
+
+            train_loader = DataLoader(
+                train_loader.dataset,
+                batch_size=opt.batchSize,
+                shuffle=True,
+                num_workers=opt.threads,
+                pin_memory=True,
+                prefetch_factor=2,
+                generator=g,
+                worker_init_fn=_seed_worker,
+            )
             train_metrics = train_one_epoch(
                 model, train_loader, criterion, optimizer, scheduler, scaler, device
             )
-            val_metrics = evaluate(model, val_loader, criterion, device)
+            # Conditional evaluation to speed up iteration
+            do_eval = ((epoch + 1) % opt.eval_interval == 0)
+            if do_eval:
+                limit = opt.val_limit if opt.val_limit and opt.val_limit > 0 else None
+                val_metrics = evaluate(model, val_loader, criterion, device, limit)
+            else:
+                val_metrics = None
 
             # Scalars: total loss
             writer.add_scalar("Loss/train", train_metrics["loss"], epoch)
-            writer.add_scalar("Loss/val", val_metrics["loss"], epoch)
+            if val_metrics is not None:
+                writer.add_scalar("Loss/val", val_metrics["loss"], epoch)
             # Scalars: loss components
             writer.add_scalar("MSE/train", train_metrics["mse"], epoch)
             writer.add_scalar("PD/train", train_metrics["pd"], epoch)
             writer.add_scalar("Pseudo/train", train_metrics["pseudo"], epoch)
             writer.add_scalar("Res/train", train_metrics["res"], epoch)
-            writer.add_scalar("MSE/val", val_metrics["mse"], epoch)
-            writer.add_scalar("PD/val", val_metrics["pd"], epoch)
-            writer.add_scalar("Pseudo/val", val_metrics["pseudo"], epoch)
-            writer.add_scalar("Res/val", val_metrics["res"], epoch)
+            if val_metrics is not None:
+                writer.add_scalar("MSE/val", val_metrics["mse"], epoch)
+                writer.add_scalar("PD/val", val_metrics["pd"], epoch)
+                writer.add_scalar("Pseudo/val", val_metrics["pseudo"], epoch)
+                writer.add_scalar("Res/val", val_metrics["res"], epoch)
             # Console print with detailed breakdown
-            print(
-                (
-                    f"Epoch {epoch+1}/{opt.nEpochs} \n"
-                    f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
-                    f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
-                    f"Val: Loss {val_metrics['loss']:.4f}, MSE {val_metrics['mse']:.4f}, PD {val_metrics['pd']:.4f}, "
-                    f"Pseudo {val_metrics['pseudo']:.4f}, Res {val_metrics['res']:.4f}"
+            if val_metrics is not None:
+                print(
+                    (
+                        f"Epoch {epoch+1}/{opt.nEpochs} \n"
+                        f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
+                        f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
+                        f"Val: Loss {val_metrics['loss']:.4f}, MSE {val_metrics['mse']:.4f}, PD {val_metrics['pd']:.4f}, "
+                        f"Pseudo {val_metrics['pseudo']:.4f}, Res {val_metrics['res']:.4f}"
+                    )
                 )
-            )
-
-            if val_metrics["loss"] < best_val:
-                best_val = val_metrics["loss"]
-                torch.save(model.state_dict(), os.path.join(ckpt_dir, "best_model.pth"))
-                no_improve = 0
             else:
-                no_improve += 1
-                if no_improve >= opt.early_stop_patience:
-                    print("Early stopping triggered")
-                    break
+                print(
+                    (
+                        f"Epoch {epoch+1}/{opt.nEpochs} \n"
+                        f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
+                        f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
+                        f"Val: skipped (eval_interval={opt.eval_interval})"
+                    )
+                )
+
+            if val_metrics is not None:
+                if val_metrics["loss"] < best_val:
+                    best_val = val_metrics["loss"]
+                    torch.save(model.state_dict(), os.path.join(ckpt_dir, "best_model.pth"))
+                    no_improve = 0
+                else:
+                    no_improve += 1
+                    if no_improve >= opt.early_stop_patience:
+                        print("Early stopping triggered")
+                        break
 
     if opt.mode in {"test", "both"}:
         best_model_path = os.path.join(ckpt_dir, "best_model.pth")
