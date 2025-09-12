@@ -42,13 +42,17 @@ class Options:
     batchSize: int = 32
     testBatchSize: int = 8
     valBatchSize: int = 8
-    nEpochs: int = 20
+    nEpochs: int = 5
     lr: float = 3e-4
     weight_decay: float = 5e-5
     w_pix: float = 1.0
     w_grad: float = 0.5
     w_pseudo: float = 0.1
     w_res: float = 0.1
+    # Spectral detail preservation
+    w_spec: float = 0.0
+    spec_low: float = 0.15  # fraction of Nyquist (radial)
+    spec_high: float = 0.5  # fraction of Nyquist (radial)
     k_val: int = 3
     eval_interval: int = 1  # evaluate every N epochs
     val_limit: int = 0      # limit number of validation images (0=all)
@@ -63,6 +67,8 @@ class Options:
     noise_mode: str = "uniform"  # choices: 'anisotropic', 'uniform'
     # Noise configuration
     noise_sigma_std: float = 0.25
+    # Inference
+    tta: bool = False
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -84,6 +90,12 @@ def parse_args() -> Options:
     parser.add_argument("--w_grad", type=float, default=Options.w_grad)
     parser.add_argument("--w_pseudo", type=float, default=Options.w_pseudo)
     parser.add_argument("--w_res", type=float, default=Options.w_res)
+    parser.add_argument("--w_spec", type=float, default=Options.w_spec,
+                        help="Weight for spectral band loss to preserve periodic details")
+    parser.add_argument("--spec_low", type=float, default=Options.spec_low,
+                        help="Lower bound (0-0.5) of radial frequency band")
+    parser.add_argument("--spec_high", type=float, default=Options.spec_high,
+                        help="Upper bound (0-0.5) of radial frequency band")
     parser.add_argument("--k_val", type=int, default=Options.k_val)
     parser.add_argument("--eval_interval", type=int, default=Options.eval_interval)
     parser.add_argument("--val_limit", type=int, default=Options.val_limit,
@@ -100,6 +112,8 @@ def parse_args() -> Options:
     parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
     parser.add_argument("--noise_sigma_std", type=float, default=Options.noise_sigma_std,
                         help="Standard deviation for generated noise sigma")
+    parser.add_argument("--tta", action="store_true", default=Options.tta,
+                        help="Enable test-time augmentation (unit-circle averaging)")
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -251,6 +265,9 @@ class CustomLoss(nn.Module):
         w_grad: float = 0.5,
         w_pseudo: float = 0.1,
         w_res: float = 0.1,
+        w_spec: float = 0.0,
+        spec_low: float = 0.15,
+        spec_high: float = 0.5,
     ) -> None:
         super().__init__()
         self.k_val = k_val
@@ -258,6 +275,9 @@ class CustomLoss(nn.Module):
         self.w_grad = w_grad
         self.w_pseudo = w_pseudo
         self.w_res = w_res
+        self.w_spec = w_spec
+        self.spec_low = spec_low
+        self.spec_high = spec_high
 
         # Fixed convolution modules for derivatives and local sums
         self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
@@ -318,11 +338,17 @@ class CustomLoss(nn.Module):
         res_map_t = self._residue_map(targets)
         res_gap = (res_map_o - res_map_t).abs().mean()
 
+        # 5) Spectral band amplitude preservation (high-frequency details)
+        spec_loss = torch.tensor(0.0, device=outputs.device, dtype=outputs.dtype)
+        if self.w_spec > 0:
+            spec_loss = self._spectral_band_l1(outputs, targets, self.spec_low, self.spec_high)
+
         total_loss = (
             self.w_pix * pixel
             + self.w_grad * grad
             + self.w_pseudo * pseudo_gap
             + self.w_res * res_gap
+            + self.w_spec * spec_loss
         )
 
         # Absolute metrics for reporting
@@ -393,6 +419,43 @@ class CustomLoss(nn.Module):
         c = delta1 + delta2 + delta3 + delta4
         c = torch.where(c.abs() < 1e-6, torch.zeros_like(c), c)
         return (c != 0).float()
+
+    def _spectral_band_l1(
+        self,
+        out: torch.Tensor,
+        tgt: torch.Tensor,
+        low: float,
+        high: float,
+    ) -> torch.Tensor:
+        """L1 difference of amplitude spectra within a radial band.
+
+        Args:
+            out, tgt: (B,1,H,W) phase tensors
+            low, high: fractions in [0, 0.5], relative to Nyquist
+        """
+        B, C, H, W = out.shape
+        # Centered FFT amplitude
+        def amp(x: torch.Tensor) -> torch.Tensor:
+            X = torch.fft.fftshift(torch.fft.fft2(x.squeeze(1), norm="ortho"), dim=(-2, -1))
+            return X.abs()
+
+        A_o = amp(out)
+        A_t = amp(tgt)
+
+        # Radial mask
+        fy = torch.fft.fftfreq(H, d=1.0).to(out.device)
+        fx = torch.fft.fftfreq(W, d=1.0).to(out.device)
+        FY, FX = torch.meshgrid(fy, fx, indexing="ij")
+        R = torch.sqrt(FY**2 + FX**2)
+        # Nyquist corresponds to 0.5 in torch.fft.fftfreq units
+        mask = (R >= low) & (R <= high)
+        mask = mask.to(out.dtype)
+
+        # Broadcast mask to batch
+        diff = (A_o - A_t).abs() * mask
+        # Normalize by number of masked elements to make scale invariant
+        denom = mask.sum().clamp_min(1.0)
+        return diff.sum(dim=(1, 2)) .mean() / denom
 
 
 
@@ -465,7 +528,10 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
     with torch.no_grad():
         for i, (clean, noisy) in enumerate(tqdm(loader, desc="Testing", unit="batch")):
             clean, noisy = clean.to(device), noisy.to(device)
-            outputs = model(noisy)
+            if opt.tta:
+                outputs = tta_infer(model, noisy)
+            else:
+                outputs = model(noisy)
             loss, _, res_t, pd_t, pseudo_t = criterion(outputs, clean)
 
             bsz = clean.size(0)
@@ -488,7 +554,13 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
 
                 if saved_count < 10:
                     model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
-                    save_image_comparison(clean[b:b+1], noisy[b:b+1], outputs[b:b+1], saved_count, model_name_for_save, opt.model_dir)
+                    result_base = getattr(opt, "model_dir_run", opt.model_dir)
+                    # 直接将 run 目录传给保存函数，避免再次拼接模型名
+                    save_image_comparison(
+                        clean[b:b+1], noisy[b:b+1], outputs[b:b+1],
+                        saved_count, model_name_for_save, result_base,
+                        append_model=False,
+                    )
                     saved_count += 1
 
     # Averages per image
@@ -511,6 +583,50 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
         f"PhaseDerivVar: {avg_pd:.4f}, Pseudocoherence: {avg_pseudo:.4f}, ResidueCount: {avg_res:.4f}"
     )
     print(f"Average inference time: {avg_time:.4f}s")
+
+
+def _apply_aug(x: torch.Tensor, k: int) -> torch.Tensor:
+    """Apply one of 8 D4 transforms by index k in [0..7]."""
+    # k: 0..3 rotations, optionally followed by horizontal flip (k>=4)
+    rot = k % 4
+    out = torch.rot90(x, rot, dims=(-2, -1))
+    if k >= 4:
+        out = torch.flip(out, dims=(-1,))
+    return out
+
+
+def _invert_aug(x: torch.Tensor, k: int) -> torch.Tensor:
+    """Invert D4 transform by index k."""
+    # Inverse of horizontal flip is itself
+    if k >= 4:
+        x = torch.flip(x, dims=(-1,))
+    rot = (- (k % 4)) % 4
+    x = torch.rot90(x, rot, dims=(-2, -1))
+    return x
+
+
+@torch.no_grad()
+def tta_infer(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """8-way TTA with unit-circle averaging for wrapped phase.
+
+    Args:
+        x: (B,1,H,W)
+    Returns:
+        (B,1,H,W) averaged prediction
+    """
+    preds_sin = []
+    preds_cos = []
+    for k in range(8):
+        xa = _apply_aug(x, k)
+        ya = model(xa)
+        ya = _invert_aug(ya, k)
+        preds_sin.append(torch.sin(ya))
+        preds_cos.append(torch.cos(ya))
+
+    mean_sin = torch.stack(preds_sin, dim=0).mean(dim=0)
+    mean_cos = torch.stack(preds_cos, dim=0).mean(dim=0)
+    y = torch.atan2(mean_sin, mean_cos)
+    return y
 
 
 # -----------------------------------------------------------------------------
@@ -546,6 +662,9 @@ def main() -> None:
         w_grad=opt.w_grad,
         w_pseudo=opt.w_pseudo,
         w_res=opt.w_res,
+        w_spec=opt.w_spec,
+        spec_low=opt.spec_low,
+        spec_high=opt.spec_high,
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
@@ -558,10 +677,23 @@ def main() -> None:
     )
     scaler = GradScaler()
     run_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
-    writer = SummaryWriter(f"runs/{run_name}")
-    # 按模型名分目录存放权重，避免不同模型互相覆盖
+    # Avoid TensorBoard runs being overwritten: create unique subdir per run
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    cfg_tag = (
+        f"bs{opt.batchSize}_lr{opt.lr:g}_w{opt.w_pix:g}-{opt.w_grad:g}-{opt.w_pseudo:g}-{opt.w_res:g}-{opt.w_spec:g}"
+        f"_k{opt.k_val}_nm{opt.noise_mode}_ns{opt.noise_sigma_std:g}_seed{opt.seed}"
+    )
+    run_dir = os.path.join("runs", run_name, f"{ts}_{cfg_tag}")
+    os.makedirs(run_dir, exist_ok=True)
+    writer = SummaryWriter(run_dir)
+    print(f"TensorBoard logdir: {run_dir}")
+    # 按模型名分目录存放权重，避免不同模型互相覆盖 + 进一步区分每次运行
     ckpt_dir = os.path.join(opt.model_dir, run_name)
+    ckpt_run_dir = os.path.join(ckpt_dir, f"{ts}_{cfg_tag}")
     os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(ckpt_run_dir, exist_ok=True)
+    print(f"Checkpoint dir (base): {ckpt_dir}")
+    print(f"Checkpoint dir (run):  {ckpt_run_dir}")
 
     best_val = float("inf")
     no_improve = 0
@@ -650,7 +782,9 @@ def main() -> None:
             if val_metrics is not None:
                 if val_metrics["loss"] < best_val:
                     best_val = val_metrics["loss"]
+                    # 保存到基目录（用于继续训练）和本次运行目录（用于区分不同实验）
                     torch.save(model.state_dict(), os.path.join(ckpt_dir, "best_model.pth"))
+                    torch.save(model.state_dict(), os.path.join(ckpt_run_dir, "best_model.pth"))
                     no_improve = 0
                 else:
                     no_improve += 1
@@ -662,6 +796,8 @@ def main() -> None:
         best_model_path = os.path.join(ckpt_dir, "best_model.pth")
         if os.path.exists(best_model_path):
             model.load_state_dict(torch.load(best_model_path, map_location=device))
+        # 将本次运行的保存目录传递给测试阶段保存图像
+        setattr(opt, "model_dir_run", ckpt_run_dir)
         test(model, test_loader, criterion, device, opt)
 
     writer.close()
