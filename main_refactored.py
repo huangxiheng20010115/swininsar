@@ -57,10 +57,13 @@ class Options:
     save_interval: int = 1
     model_dir: str = "savemodel"
     early_stop_patience: int = 100
-    fixed_noise_dir: str = "fixed_noises_datan"
+    fixed_noise_dir: str = "data/fixed_noises_datan_0.25"
     noise_repeats: int = 1
     model_type: str = "swinir"  # choices: 'swinir', 'monet'
     noise_mode: str = "uniform"  # choices: 'anisotropic', 'uniform'
+    # Noise configuration
+    noise_sigma_std: float = 0.25
+
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -96,6 +99,9 @@ def parse_args() -> Options:
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
     parser.add_argument("--model_type", choices=["swinir", "monet", "dncnn"], default=Options.model_type)
     parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
+    parser.add_argument("--noise_sigma_std", type=float, default=Options.noise_sigma_std,
+                        help="Standard deviation for generated noise sigma")
+
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -129,7 +135,8 @@ def create_dataloaders(opt: Options):
             root_dir=opt.traindata_dir,
             mode="train",
             noise_sigma_mean=0,
-            noise_sigma_std=1,
+            noise_sigma_std=opt.noise_sigma_std,
+
             transform=train_transform,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
@@ -147,7 +154,7 @@ def create_dataloaders(opt: Options):
             root_dir=opt.valdata_dir,
             mode="val",
             noise_sigma_mean=0,
-            noise_sigma_std=1,
+            noise_sigma_std=opt.noise_sigma_std,
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
@@ -167,7 +174,7 @@ def create_dataloaders(opt: Options):
             root_dir=opt.testdata_dir,
             mode="test",
             noise_sigma_mean=0,
-            noise_sigma_std=1,
+            noise_sigma_std=opt.noise_sigma_std,
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,

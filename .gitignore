@@ -12,6 +12,8 @@ __pycache__/
 savemodel/
 benchmarkmodel/
 
+data/
+
 # 训练日志 & TensorBoard
 runs/
 *.log
@@ -26,3 +28,4 @@ Thumbs.db
 # 临时文件
 *.tmp
 *.bak
+
