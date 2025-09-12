@@ -134,10 +134,17 @@ class InsarDataset(Dataset):
         noisy_complex_number = real_part + 1j * imag_part
         return np.angle(noisy_complex_number)
 
-    def refresh_epoch_noise(self):
-        """Regenerate a fresh set of noisy phases for training each epoch."""
+    def refresh_epoch_noise(self, seed: int | None = None):
+        """Regenerate a fresh set of noisy phases for training each epoch.
+
+        If ``seed`` is provided, numpy/random seeds are set for reproducibility
+        while still changing across epochs (seed should incorporate epoch).
+        """
         if self.mode != "train":
             return
+        if seed is not None:
+            np.random.seed(seed)
+            random.seed(seed)
         self.current_noises = []
         for img_path in self.image_paths:
             img = Image.open(img_path)

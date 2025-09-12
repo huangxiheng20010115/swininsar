@@ -1,0 +1,28 @@
+# 固定噪声数据
+fixed_noises_datan/
+fixed_noises_debug/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 模型权重 & 中间结果
+savemodel/
+benchmarkmodel/
+
+# 训练日志 & TensorBoard
+runs/
+*.log
+
+# 数据集缓存（如果有）
+dataset/__pycache__/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 临时文件
+*.tmp
+*.bak
