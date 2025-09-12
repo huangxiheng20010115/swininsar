@@ -70,6 +70,7 @@ class Options:
     # Inference
     tta: bool = False
 
+
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------
@@ -114,6 +115,7 @@ def parse_args() -> Options:
                         help="Standard deviation for generated noise sigma")
     parser.add_argument("--tta", action="store_true", default=Options.tta,
                         help="Enable test-time augmentation (unit-circle averaging)")
+
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -148,6 +150,7 @@ def create_dataloaders(opt: Options):
             mode="train",
             noise_sigma_mean=0,
             noise_sigma_std=opt.noise_sigma_std,
+
             transform=train_transform,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
