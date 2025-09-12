@@ -8,26 +8,21 @@ import warnings
 from dataclasses import dataclass
 
 import numpy as np
+import random
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.amp import GradScaler, autocast
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import OneCycleLR
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-from skimage.metrics import peak_signal_noise_ratio as psnr
-from skimage.metrics import structural_similarity as ssim
+from skimage import metrics
+import importlib.util
 from dataset.dataset import InsarDataset, train_transform, test_transform
 from models.network_swinir import SwinIR
+from models.network_dncnn import DnCNN
 from models.utils import save_image_comparison
-from tools import (
-    calculate_phase_derivative_variance,
-    calculate_pseudocoherence,
-    compute_residue_points,
-)
-
 import pynvml
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -39,22 +34,35 @@ warnings.filterwarnings("ignore", category=UserWarning)
 # -----------------------------------------------------------------------------
 @dataclass
 class Options:
-    mode: str = "train"
-    traindata_dir: str = "data/clean/train"
-    valdata_dir: str = "data/clean/val"
-    testdata_dir: str = "data/clean/test"
-    threads: int = 8
-    batchSize: int = 8
-    testBatchSize: int = 1
-    valBatchSize: int = 1
+    mode: str = "both"
+    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"
+    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"
+    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"
+    threads: int = 32
+    batchSize: int = 32
+    testBatchSize: int = 8
+    valBatchSize: int = 8
     nEpochs: int = 20
-    lr: float = 1e-3
+    lr: float = 3e-4
+    weight_decay: float = 5e-5
+    w_pix: float = 1.0
+    w_grad: float = 0.5
+    w_pseudo: float = 0.1
+    w_res: float = 0.1
+    k_val: int = 3
+    eval_interval: int = 1  # evaluate every N epochs
+    val_limit: int = 0      # limit number of validation images (0=all)
+    deterministic: bool = False
     seed: int = 123
     save_interval: int = 1
     model_dir: str = "savemodel"
-    early_stop_patience: int = 10
-    fixed_noise_dir: str = "fixed_noises_o"
-    noise_repeats: int = 3
+    early_stop_patience: int = 100
+    fixed_noise_dir: str = "data/fixed_noises_datan_0.25"
+    noise_repeats: int = 1
+    model_type: str = "swinir"  # choices: 'swinir', 'monet'
+    noise_mode: str = "uniform"  # choices: 'anisotropic', 'uniform'
+    # Noise configuration
+    noise_sigma_std: float = 0.25
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -71,12 +79,27 @@ def parse_args() -> Options:
     parser.add_argument("--valBatchSize", type=int, default=Options.valBatchSize)
     parser.add_argument("--nEpochs", type=int, default=Options.nEpochs)
     parser.add_argument("--lr", type=float, default=Options.lr)
+    parser.add_argument("--weight_decay", type=float, default=Options.weight_decay)
+    parser.add_argument("--w_pix", type=float, default=Options.w_pix)
+    parser.add_argument("--w_grad", type=float, default=Options.w_grad)
+    parser.add_argument("--w_pseudo", type=float, default=Options.w_pseudo)
+    parser.add_argument("--w_res", type=float, default=Options.w_res)
+    parser.add_argument("--k_val", type=int, default=Options.k_val)
+    parser.add_argument("--eval_interval", type=int, default=Options.eval_interval)
+    parser.add_argument("--val_limit", type=int, default=Options.val_limit,
+                        help="Max number of validation images to evaluate per epoch (0=all)")
+    parser.add_argument("--deterministic", action="store_true", default=Options.deterministic,
+                        help="Enable deterministic cuDNN (slower but reproducible)")
     parser.add_argument("--seed", type=int, default=Options.seed)
     parser.add_argument("--save_interval", type=int, default=Options.save_interval)
     parser.add_argument("--model_dir", type=str, default=Options.model_dir)
     parser.add_argument("--early_stop_patience", type=int, default=Options.early_stop_patience)
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
+    parser.add_argument("--model_type", choices=["swinir", "monet", "dncnn"], default=Options.model_type)
+    parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
+    parser.add_argument("--noise_sigma_std", type=float, default=Options.noise_sigma_std,
+                        help="Standard deviation for generated noise sigma")
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -110,10 +133,10 @@ def create_dataloaders(opt: Options):
             root_dir=opt.traindata_dir,
             mode="train",
             noise_sigma_mean=0,
-            noise_sigma_std=1,
-
+            noise_sigma_std=opt.noise_sigma_std,
             transform=train_transform,
             num_noises=opt.noise_repeats,
+            noise_mode=opt.noise_mode,
         )
         train_loader = DataLoader(
             train_dataset,
@@ -128,10 +151,11 @@ def create_dataloaders(opt: Options):
             root_dir=opt.valdata_dir,
             mode="val",
             noise_sigma_mean=0,
-            noise_sigma_std=1,
+            noise_sigma_std=opt.noise_sigma_std,
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
+            noise_mode=opt.noise_mode,
 
         )
         val_loader = DataLoader(
@@ -147,10 +171,11 @@ def create_dataloaders(opt: Options):
             root_dir=opt.testdata_dir,
             mode="test",
             noise_sigma_mean=0,
-            noise_sigma_std=1,
+            noise_sigma_std=opt.noise_sigma_std,
             transform=test_transform,
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
+            noise_mode=opt.noise_mode,
         )
         test_loader = DataLoader(
             test_dataset,
@@ -163,71 +188,150 @@ def create_dataloaders(opt: Options):
     return train_loader, val_loader, test_loader
 
 
-def build_model(device: torch.device) -> nn.Module:
-    """Instantiate the original SwinIR model."""
-    model = SwinIR(
-        upscale=1,
-        in_chans=1,
-        img_size=64,
-        window_size=8,
-        img_range=1,
-        depths=[6, 6, 6, 6],
-        embed_dim=48,
-        num_heads=[6, 6, 6, 6],
-        mlp_ratio=2,
-        upsampler="",
-        resi_connection="1conv",
-        use_checkpoint=True,
-    )
-    return model.to(device)
+def build_model(device: torch.device, model_type: str) -> nn.Module:
+    """Build model by type."""
+    if model_type == "swinir":
+        model = SwinIR(
+            upscale=1,
+            in_chans=1,
+            img_size=64,
+            window_size=8,
+            img_range=1,
+            depths=[6, 6, 6, 6],
+            embed_dim=48,
+            num_heads=[6, 6, 6, 6],
+            mlp_ratio=2,
+            upsampler="",
+            resi_connection="1conv",
+            use_checkpoint=True,
+        )
+        return model.to(device)
+    elif model_type == "dncnn":
+        model = DnCNN(in_nc=1, out_nc=1, nc=64, nb=17, act_mode='L')
+        return model.to(device)
+    elif model_type == "monet":
+        # 使用项目内的 INSAR-MONet 结构文件
+        monet_dir = "/home/huangxiheng/vscode/swininsar/models"
+        model_py = os.path.join(monet_dir, "INSAR-MONet.py")
+        spec = importlib.util.spec_from_file_location("insar_monet_model", model_py)
+        if spec is None or spec.loader is None:
+            raise ImportError("Failed to load INSAR-MONet model.py")
+        monet_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(monet_module)  # type: ignore
+        INSAR_MONet = getattr(monet_module, "Net")
+        model = INSAR_MONet()
+        # 内置固定权重路径（用户给定的模型参数文件）
+        default_monet_weights = "/home/huangxiheng/vscode/swininsar/benchmarkmodel/INSAR-MONet"
+        if os.path.exists(default_monet_weights):
+            state = torch.load(default_monet_weights, map_location=device)
+            model.load_state_dict(state)
+        return model.to(device)
+    else:
+        raise ValueError(f"Unknown model_type: {model_type}")
 
 
 # -----------------------------------------------------------------------------
 # Loss Function
 # -----------------------------------------------------------------------------
 class CustomLoss(nn.Module):
-    """Composite loss combining several phase-based metrics."""
+    """Wrap-aware, GT-consistency loss to avoid over-smoothing.
+
+    Returns:
+        total_loss,
+        pixel_charbonnier,
+        residue_ratio_abs (on outputs),
+        phase_derivative_variance_abs (on outputs),
+        pseudocoherence_abs (on outputs)
+    """
 
     def __init__(
         self,
         k_val: int = 3,
-        alpha: float = 1.0,
-        beta: float = 1.0,
-        gamma: float = 1.0,
-        delta: float = 1.0,
+        w_pix: float = 1.0,
+        w_grad: float = 0.5,
+        w_pseudo: float = 0.1,
+        w_res: float = 0.1,
     ) -> None:
         super().__init__()
         self.k_val = k_val
-        self.alpha = alpha
-        self.beta = beta
-        self.gamma = gamma
-        self.delta = delta
+        self.w_pix = w_pix
+        self.w_grad = w_grad
+        self.w_pseudo = w_pseudo
+        self.w_res = w_res
 
-        # Convolution kernels pre-registered for efficiency
-        kernel_x = torch.tensor([[1, -1]], dtype=torch.float32).view(1, 1, 1, 2)
-        kernel_y = torch.tensor([[1], [-1]], dtype=torch.float32).view(1, 1, 2, 1)
-        pc_kernel = torch.ones((1, 1, k_val, k_val), dtype=torch.float32)
-        self.register_buffer("kernel_x", kernel_x)
-        self.register_buffer("kernel_y", kernel_y)
-        self.register_buffer("pc_kernel", pc_kernel)
+        # Fixed convolution modules for derivatives and local sums
+        self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
+        self.deriv_y = nn.Conv2d(1, 1, kernel_size=(2, 1), padding=(0, 0), bias=False)
+        self.pc_conv = nn.Conv2d(1, 1, kernel_size=(k_val, k_val), padding=k_val // 2, bias=False)
 
+        with torch.no_grad():
+            self.deriv_x.weight.copy_(torch.tensor([[1, -1]], dtype=torch.float32).view(1, 1, 1, 2))
+            self.deriv_y.weight.copy_(torch.tensor([[1], [-1]], dtype=torch.float32).view(1, 1, 2, 1))
+            self.pc_conv.weight.fill_(1.0)
+
+        for param in self.deriv_x.parameters():
+            param.requires_grad = False
+        for param in self.deriv_y.parameters():
+            param.requires_grad = False
+        for param in self.pc_conv.parameters():
+            param.requires_grad = False
+
+    @staticmethod
+    def _wrap(x: torch.Tensor) -> torch.Tensor:
+        return torch.angle(torch.exp(1j * x))
+
+    @staticmethod
+    def _charbonnier(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        return torch.sqrt(x * x + eps)
 
     def forward(self, outputs: torch.Tensor, targets: torch.Tensor):
-        phase_diff = torch.angle(torch.exp(1j * (outputs - targets)))
-        mse_loss = torch.mean(phase_diff ** 2)
+        # Ensure dtype match for internal fixed convs
+        dtype = outputs.dtype
+        self.deriv_x.weight.data = self.deriv_x.weight.data.to(dtype=dtype)
+        self.deriv_y.weight.data = self.deriv_y.weight.data.to(dtype=dtype)
+        self.pc_conv.weight.data = self.pc_conv.weight.data.to(dtype=dtype)
 
-        pd_loss = self._phase_derivative_variance(outputs)
-        pseudo_loss = self._pseudocoherence(outputs)
-        res_loss = self._residue_ratio(outputs)
+        # 1) Pixel-level wrap-aware Charbonnier
+        phase_diff = self._wrap(outputs - targets)
+        pixel = self._charbonnier(phase_diff).mean()
+
+        # 2) Gradient consistency (x and y)
+        dx_o = self._wrap(self.deriv_x(outputs) - self.deriv_x(targets))
+        dy_o = self._wrap(self.deriv_y(outputs) - self.deriv_y(targets))
+        grad = (self._charbonnier(dx_o).mean() + self._charbonnier(dy_o).mean())
+
+        # 3) Pseudocoherence consistency (local coherence gap)
+        sin_o = torch.sin(outputs)
+        cos_o = torch.cos(outputs)
+        sin_t = torch.sin(targets)
+        cos_t = torch.cos(targets)
+        sin_sum_o = self.pc_conv(sin_o)
+        cos_sum_o = self.pc_conv(cos_o)
+        sin_sum_t = self.pc_conv(sin_t)
+        cos_sum_t = self.pc_conv(cos_t)
+        pseudo_o = torch.sqrt(sin_sum_o ** 2 + cos_sum_o ** 2) / (self.k_val ** 2)
+        pseudo_t = torch.sqrt(sin_sum_t ** 2 + cos_sum_t ** 2) / (self.k_val ** 2)
+        pseudo_gap = (pseudo_o - pseudo_t).abs().mean()
+
+        # 4) Residue map consistency (difference of residue maps)
+        res_map_o = self._residue_map(outputs)
+        res_map_t = self._residue_map(targets)
+        res_gap = (res_map_o - res_map_t).abs().mean()
 
         total_loss = (
-            self.alpha * mse_loss
-            + self.beta * pd_loss
-            + self.gamma * (1 - pseudo_loss)
-            + self.delta * res_loss
+            self.w_pix * pixel
+            + self.w_grad * grad
+            + self.w_pseudo * pseudo_gap
+            + self.w_res * res_gap
         )
 
-        return total_loss, mse_loss, res_loss, pd_loss, pseudo_loss
+        # Absolute metrics for reporting
+        pd_abs = self._phase_derivative_variance(outputs)
+        pseudo_abs = self._pseudocoherence(outputs)
+        res_abs = self._residue_ratio(outputs)
+
+        # Keep return order compatible with existing logging
+        return total_loss, pixel, res_abs, pd_abs, pseudo_abs
 
     # ------------------------------------------------------------------
     # Metric helpers
@@ -235,8 +339,18 @@ class CustomLoss(nn.Module):
     def _phase_derivative_variance(self, img: torch.Tensor) -> torch.Tensor:
         """Average phase derivative variance over batch."""
         x = img
-        delta_x = F.conv2d(x, self.kernel_x, padding=(0, 1))
-        delta_y = F.conv2d(x, self.kernel_y, padding=(1, 0))
+        # Convs are registered submodules; ensure they match input dtype
+        self.deriv_x.weight.data = self.deriv_x.weight.data.to(dtype=x.dtype)
+        self.deriv_y.weight.data = self.deriv_y.weight.data.to(dtype=x.dtype)
+        delta_x = self.deriv_x(x)
+        delta_y = self.deriv_y(x)
+        # Align shapes to common valid region (H-1, W-1)
+        min_h = min(delta_x.shape[2], delta_y.shape[2])
+        min_w = min(delta_x.shape[3], delta_y.shape[3])
+        if delta_x.shape[2] != min_h or delta_x.shape[3] != min_w:
+            delta_x = delta_x[:, :, :min_h, :min_w]
+        if delta_y.shape[2] != min_h or delta_y.shape[3] != min_w:
+            delta_y = delta_y[:, :, :min_h, :min_w]
         delta_x = torch.angle(torch.exp(1j * delta_x))
         delta_y = torch.angle(torch.exp(1j * delta_y))
         mean_dx = delta_x.mean(dim=(2, 3), keepdim=True)
@@ -249,8 +363,10 @@ class CustomLoss(nn.Module):
     def _pseudocoherence(self, img: torch.Tensor) -> torch.Tensor:
         """Average pseudocoherence over batch."""
         x = img
-        sin_sum = F.conv2d(torch.sin(x), self.pc_kernel, padding=self.k_val // 2)
-        cos_sum = F.conv2d(torch.cos(x), self.pc_kernel, padding=self.k_val // 2)
+        # Match dtype
+        self.pc_conv.weight.data = self.pc_conv.weight.data.to(dtype=x.dtype)
+        sin_sum = self.pc_conv(torch.sin(x))
+        cos_sum = self.pc_conv(torch.cos(x))
         pseudo = torch.sqrt(sin_sum**2 + cos_sum**2) / (self.k_val ** 2)
         return pseudo.mean()
 
@@ -266,6 +382,17 @@ class CustomLoss(nn.Module):
         counts = (c != 0).float().sum(dim=(1, 2))
         num_pixels = phase.shape[1] * phase.shape[2]
         return (counts / num_pixels).mean()
+
+    def _residue_map(self, img: torch.Tensor) -> torch.Tensor:
+        """Binary residue map per pixel (valid interior), float in {0,1}."""
+        phase = img.squeeze(1)
+        delta1 = torch.angle(torch.exp(1j * (phase[:, :-1, 1:] - phase[:, :-1, :-1])))
+        delta2 = torch.angle(torch.exp(1j * (phase[:, 1:, 1:] - phase[:, :-1, 1:])))
+        delta3 = torch.angle(torch.exp(1j * (phase[:, 1:, :-1] - phase[:, 1:, 1:])))
+        delta4 = torch.angle(torch.exp(1j * (phase[:, :-1, :-1] - phase[:, 1:, :-1])))
+        c = delta1 + delta2 + delta3 + delta4
+        c = torch.where(c.abs() < 1e-6, torch.zeros_like(c), c)
+        return (c != 0).float()
 
 
 
@@ -306,22 +433,26 @@ def train_one_epoch(
 
 
 def evaluate(
-    model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device
+    model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, limit: int | None = None
 ) -> dict:
     model.eval()
     total = {"loss": 0.0, "mse": 0.0, "res": 0.0, "pd": 0.0, "pseudo": 0.0}
+    total_count = 0
     with torch.no_grad():
         for clean, noisy in tqdm(loader, desc="Evaluating", leave=False):
             clean, noisy = clean.to(device), noisy.to(device)
             outputs = model(noisy)
             loss, mse, res, pd, pseudo = criterion(outputs, clean)
-            total["loss"] += loss.item()
-            total["mse"] += mse.item()
-            total["res"] += res.item()
-            total["pd"] += pd.item()
-            total["pseudo"] += pseudo.item()
-    num = len(loader)
-    return {k: v / num for k, v in total.items()}
+            bsz = clean.size(0)
+            total_count += bsz
+            total["loss"] += loss.item() * bsz
+            total["mse"] += mse.item() * bsz
+            total["res"] += res.item() * bsz
+            total["pd"] += pd.item() * bsz
+            total["pseudo"] += pseudo.item() * bsz
+            if limit is not None and total_count >= limit:
+                break
+    return {k: (v / max(total_count, 1)) for k, v in total.items()}
 
 
 def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, opt: Options) -> None:
@@ -329,37 +460,48 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
     start_time = time.time()
     total_loss = total_psnr = total_ssim = 0.0
     total_rmse = total_pd = total_pseudo = total_res = 0.0
+    total_count = 0
+    saved_count = 0
     with torch.no_grad():
         for i, (clean, noisy) in enumerate(tqdm(loader, desc="Testing", unit="batch")):
             clean, noisy = clean.to(device), noisy.to(device)
             outputs = model(noisy)
-            loss, _, _, _, _ = criterion(outputs, clean)
-            total_loss += loss.item()
+            loss, _, res_t, pd_t, pseudo_t = criterion(outputs, clean)
 
-            clean_np = clean.squeeze().cpu().numpy()
-            out_np = outputs.squeeze().cpu().numpy()
-            data_range = 2 * math.pi
-            total_psnr += psnr(clean_np, out_np, data_range=data_range)
-            total_ssim += ssim(clean_np, out_np, data_range=data_range)
-            total_rmse += np.sqrt(np.mean((clean_np - out_np) ** 2))
-            total_pd += calculate_phase_derivative_variance(out_np, 3)
-            total_pseudo += calculate_pseudocoherence(out_np, 3)
-            total_res += compute_residue_points(out_np)
+            bsz = clean.size(0)
+            total_count += bsz
+            total_loss += loss.item() * bsz
+            # Absolute metrics from criterion are batch-averaged; weight by batch size
+            total_pd += pd_t.item() * bsz
+            total_pseudo += pseudo_t.item() * bsz
+            total_res += res_t.item() * bsz
 
-            if i < 10:
-                save_image_comparison(clean, noisy, outputs, i, "SwinIR")
+            # Per-sample PSNR/SSIM/RMSE (wrap-aware)
+            for b in range(bsz):
+                clean_np = clean[b, 0].cpu().numpy()
+                out_np = outputs[b, 0].cpu().numpy()
+                data_range = 2 * math.pi
+                total_psnr += metrics.peak_signal_noise_ratio(clean_np, out_np, data_range=data_range)
+                total_ssim += metrics.structural_similarity(clean_np, out_np, data_range=data_range)
+                diff_wrap = np.angle(np.exp(1j * (clean_np - out_np)))
+                total_rmse += np.sqrt(np.mean(diff_wrap ** 2))
 
-    num = len(loader)
-    avg_loss = total_loss / num
-    avg_psnr = total_psnr / num
-    avg_ssim = total_ssim / num
-    avg_rmse = total_rmse / num
-    avg_pd = total_pd / num
-    avg_pseudo = total_pseudo / num
-    avg_res = total_res / num
+                if saved_count < 10:
+                    model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                    save_image_comparison(clean[b:b+1], noisy[b:b+1], outputs[b:b+1], saved_count, model_name_for_save, opt.model_dir)
+                    saved_count += 1
+
+    # Averages per image
+    avg_loss = total_loss / max(total_count, 1)
+    avg_psnr = total_psnr / max(total_count, 1)
+    avg_ssim = total_ssim / max(total_count, 1)
+    avg_rmse = total_rmse / max(total_count, 1)
+    avg_pd = total_pd / max(total_count, 1)
+    avg_pseudo = total_pseudo / max(total_count, 1)
+    avg_res = total_res / max(total_count, 1)
 
     elapsed = time.time() - start_time
-    avg_time = elapsed / num
+    avg_time = elapsed / max(total_count, 1)
 
     print("\n===== Test Metrics =====")
     print(
@@ -376,18 +518,36 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
 # -----------------------------------------------------------------------------
 def main() -> None:
     opt = parse_args()
+    # Global seeding for reproducibility
     torch.manual_seed(opt.seed)
+    np.random.seed(opt.seed)
+    random.seed(opt.seed)
 
     selected_device = get_free_gpu()
     device = torch.device(
         f"cuda:{selected_device}" if torch.cuda.is_available() else "cpu"
     )
-    model = build_model(device)
+    model = build_model(device, opt.model_type)
 
     train_loader, val_loader, test_loader = create_dataloaders(opt)
 
-    criterion = CustomLoss()
-    optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=1e-4)
+    # Determinism controls (may reduce speed)
+    if opt.deterministic:
+        try:
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+        except Exception:
+            pass
+
+    # For MONet we still use the same evaluation losses; they operate on phase tensors
+    criterion = CustomLoss(
+        k_val=opt.k_val,
+        w_pix=opt.w_pix,
+        w_grad=opt.w_grad,
+        w_pseudo=opt.w_pseudo,
+        w_res=opt.w_res,
+    ).to(device)
+    optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
     scheduler = OneCycleLR(
         optimizer,
@@ -397,39 +557,109 @@ def main() -> None:
         anneal_strategy="cos",
     )
     scaler = GradScaler()
-    writer = SummaryWriter(f"runs/{'SwinIR'}")
-    os.makedirs(opt.model_dir, exist_ok=True)
+    run_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    writer = SummaryWriter(f"runs/{run_name}")
+    # 按模型名分目录存放权重，避免不同模型互相覆盖
+    ckpt_dir = os.path.join(opt.model_dir, run_name)
+    os.makedirs(ckpt_dir, exist_ok=True)
 
     best_val = float("inf")
     no_improve = 0
 
     if opt.mode in {"train", "both"}:
+        # 若已存在同模型的权重，优先加载以便继续训练
+        resume_path = os.path.join(ckpt_dir, "best_model.pth")
+        if os.path.exists(resume_path):
+            try:
+                state = torch.load(resume_path, map_location=device)
+                model.load_state_dict(state, strict=False)
+                print(f"Resumed weights from: {resume_path}")
+            except Exception as e:
+                print(f"Warning: failed to resume weights: {e}")
         for epoch in range(opt.nEpochs):
+            # Per-epoch seed ensures data changes yet stays reproducible
+            epoch_seed = opt.seed + epoch
             if hasattr(train_loader.dataset, "refresh_epoch_noise"):
-                train_loader.dataset.refresh_epoch_noise()
+                train_loader.dataset.refresh_epoch_noise(seed=epoch_seed)
+
+            # Recreate train loader with epoch-seeded RNG so shuffling is reproducible per epoch
+            g = torch.Generator()
+            g.manual_seed(epoch_seed)
+
+            def _seed_worker(worker_id: int):
+                worker_seed = epoch_seed + worker_id
+                np.random.seed(worker_seed)
+                random.seed(worker_seed)
+
+            train_loader = DataLoader(
+                train_loader.dataset,
+                batch_size=opt.batchSize,
+                shuffle=True,
+                num_workers=opt.threads,
+                pin_memory=True,
+                prefetch_factor=2,
+                generator=g,
+                worker_init_fn=_seed_worker,
+            )
             train_metrics = train_one_epoch(
                 model, train_loader, criterion, optimizer, scheduler, scaler, device
             )
-            val_metrics = evaluate(model, val_loader, criterion, device)
-
-            writer.add_scalar("Loss/train", train_metrics["loss"], epoch)
-            writer.add_scalar("Loss/val", val_metrics["loss"], epoch)
-            print(
-                f"Epoch {epoch+1}/{opt.nEpochs} - TrainLoss: {train_metrics['loss']:.4f} - ValLoss: {val_metrics['loss']:.4f}"
-            )
-
-            if val_metrics["loss"] < best_val:
-                best_val = val_metrics["loss"]
-                torch.save(model.state_dict(), os.path.join(opt.model_dir, "best_model.pth"))
-                no_improve = 0
+            # Conditional evaluation to speed up iteration
+            do_eval = ((epoch + 1) % opt.eval_interval == 0)
+            if do_eval:
+                limit = opt.val_limit if opt.val_limit and opt.val_limit > 0 else None
+                val_metrics = evaluate(model, val_loader, criterion, device, limit)
             else:
-                no_improve += 1
-                if no_improve >= opt.early_stop_patience:
-                    print("Early stopping triggered")
-                    break
+                val_metrics = None
+
+            # Scalars: total loss
+            writer.add_scalar("Loss/train", train_metrics["loss"], epoch)
+            if val_metrics is not None:
+                writer.add_scalar("Loss/val", val_metrics["loss"], epoch)
+            # Scalars: loss components
+            writer.add_scalar("MSE/train", train_metrics["mse"], epoch)
+            writer.add_scalar("PD/train", train_metrics["pd"], epoch)
+            writer.add_scalar("Pseudo/train", train_metrics["pseudo"], epoch)
+            writer.add_scalar("Res/train", train_metrics["res"], epoch)
+            if val_metrics is not None:
+                writer.add_scalar("MSE/val", val_metrics["mse"], epoch)
+                writer.add_scalar("PD/val", val_metrics["pd"], epoch)
+                writer.add_scalar("Pseudo/val", val_metrics["pseudo"], epoch)
+                writer.add_scalar("Res/val", val_metrics["res"], epoch)
+            # Console print with detailed breakdown
+            if val_metrics is not None:
+                print(
+                    (
+                        f"Epoch {epoch+1}/{opt.nEpochs} \n"
+                        f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
+                        f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
+                        f"Val: Loss {val_metrics['loss']:.4f}, MSE {val_metrics['mse']:.4f}, PD {val_metrics['pd']:.4f}, "
+                        f"Pseudo {val_metrics['pseudo']:.4f}, Res {val_metrics['res']:.4f}"
+                    )
+                )
+            else:
+                print(
+                    (
+                        f"Epoch {epoch+1}/{opt.nEpochs} \n"
+                        f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
+                        f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
+                        f"Val: skipped (eval_interval={opt.eval_interval})"
+                    )
+                )
+
+            if val_metrics is not None:
+                if val_metrics["loss"] < best_val:
+                    best_val = val_metrics["loss"]
+                    torch.save(model.state_dict(), os.path.join(ckpt_dir, "best_model.pth"))
+                    no_improve = 0
+                else:
+                    no_improve += 1
+                    if no_improve >= opt.early_stop_patience:
+                        print("Early stopping triggered")
+                        break
 
     if opt.mode in {"test", "both"}:
-        best_model_path = os.path.join(opt.model_dir, "best_model.pth")
+        best_model_path = os.path.join(ckpt_dir, "best_model.pth")
         if os.path.exists(best_model_path):
             model.load_state_dict(torch.load(best_model_path, map_location=device))
         test(model, test_loader, criterion, device, opt)
