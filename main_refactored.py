@@ -64,6 +64,7 @@ class Options:
     # Noise configuration
     noise_sigma_std: float = 0.25
 
+
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------
@@ -100,6 +101,7 @@ def parse_args() -> Options:
     parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
     parser.add_argument("--noise_sigma_std", type=float, default=Options.noise_sigma_std,
                         help="Standard deviation for generated noise sigma")
+
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -134,6 +136,7 @@ def create_dataloaders(opt: Options):
             mode="train",
             noise_sigma_mean=0,
             noise_sigma_std=opt.noise_sigma_std,
+
             transform=train_transform,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
