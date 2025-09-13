@@ -4,9 +4,9 @@ import os
 # 定义用于保存图像的辅助函数
 
 
-def save_image_comparison(clean_phase, noisy_phase, outputs, idx, model, result_dir):
+def save_image_comparison(clean_phase, noisy_phase, outputs, idx, model, result_dir, append_model: bool = True):
     # 确保保存目录存在
-    save_dir = os.path.join(result_dir, model)
+    save_dir = os.path.join(result_dir, model) if append_model else result_dir
     os.makedirs(save_dir, exist_ok=True)
 
     # 保存去噪声图像
