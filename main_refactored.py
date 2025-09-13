@@ -34,41 +34,51 @@ warnings.filterwarnings("ignore", category=UserWarning)
 # -----------------------------------------------------------------------------
 @dataclass
 class Options:
-    mode: str = "both"
-    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"
-    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"
-    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"
-    threads: int = 32
-    batchSize: int = 32
-    testBatchSize: int = 8
-    valBatchSize: int = 8
-    nEpochs: int = 5
-    lr: float = 3e-4
-    weight_decay: float = 5e-5
-    w_pix: float = 1.0
-    w_grad: float = 0.5
-    w_pseudo: float = 0.1
-    w_res: float = 0.1
-    # Spectral detail preservation
-    w_spec: float = 0.0
-    spec_low: float = 0.15  # fraction of Nyquist (radial)
-    spec_high: float = 0.5  # fraction of Nyquist (radial)
-    k_val: int = 3
-    eval_interval: int = 1  # evaluate every N epochs
-    val_limit: int = 0      # limit number of validation images (0=all)
-    deterministic: bool = False
-    seed: int = 123
-    save_interval: int = 1
-    model_dir: str = "savemodel"
-    early_stop_patience: int = 100
-    fixed_noise_dir: str = "data/fixed_noises_datan_0.25"
-    noise_repeats: int = 1
-    model_type: str = "swinir"  # choices: 'swinir', 'monet'
-    noise_mode: str = "uniform"  # choices: 'anisotropic', 'uniform'
-    # Noise configuration
-    noise_sigma_std: float = 0.25
-    # Inference
-    tta: bool = False
+    mode: str = "both"  # 运行模式：train / test / both
+    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"  # 训练集目录
+    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"      # 验证集目录
+    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"    # 测试集目录
+    threads: int = 16            # DataLoader 线程/进程数
+    batchSize: int = 16          # 训练 batch 大小
+    testBatchSize: int = 8       # 测试 batch 大小
+    valBatchSize: int = 8        # 验证 batch 大小
+    nEpochs: int = 10            # 训练总轮数
+    lr: float = 3e-4             # 初始学习率
+    weight_decay: float = 5e-5   # 权重衰减（L2 正则）
+    w_pix: float = 1.0           # 像素级 Charbonnier（包裹差）损失权重
+    w_grad: float = 0.5          # 相位梯度一致性损失权重
+    w_pseudo: float = 0.1        # 伪相干度差距项权重（若启用计入总损失）
+    w_res: float = 0.1           # 残差（涡旋）图差距项权重（若启用计入总损失）
+    # 是否将某些项计入总损失（否则仅统计为指标）
+    use_pseudo_loss: bool = False  # True 则将伪相干度 gap 计入总损失
+    use_residue_loss: bool = False # True 则将残差图 gap 计入总损失
+    # 频谱细节保留（在 exp(i·phase) 域比较谱幅）
+    w_spec: float = 0.0           # 频谱带通 L1 损失的权重（0 表示关闭）
+    spec_low: float = 0.15        # 频带下界（相对 Nyquist 的比例 0~0.5）
+    spec_high: float = 0.5        # 频带上界（相对 Nyquist 的比例 0~0.5）
+    k_val: int = 3                # 伪相干度窗口大小（k×k 卷积核）
+    eval_interval: int = 1        # 验证间隔：每 N 个 epoch 验证一次
+    val_limit: int = 0            # 验证最多评估的图像数（0 表示全部）
+    deterministic: bool = False   # 是否开启确定性（可复现，可能更慢）
+    seed: int = 123               # 随机种子
+    save_interval: int = 1        # 保存间隔（当前主要用于日志/保留接口）
+    model_dir: str = "savemodel"  # 权重与结果保存的根目录
+    early_stop_patience: int = 100 # 早停耐心值（验证损失无提升的轮数上限）
+    fixed_noise_dir: str = "data/fixed_noises_datan_0.5"  # 固定噪声保存/加载目录
+    noise_repeats: int = 1        # 每张原图生成的噪声副本数量
+    model_type: str = "swinir"    # 模型类型：'swinir' / 'monet' / 'dncnn'
+    model_alias: str = ""          # 自定义模型别名/目录名（为空则用默认，如 'SwinIR'）
+    # 训练恢复控制
+    resume: bool = False            # 是否从已有权重恢复（默认不开启，完全新实验）
+    resume_from: str = ""          # 指定恢复的权重路径（优先级高于 resume）
+    noise_mode: str = "uniform"    # 噪声模式：'anisotropic'（各向异性）/ 'uniform'（均匀）
+    # 噪声配置
+    noise_sigma_std: float = 0.5   # 生成噪声强度的标准差（Rayleigh/高斯混合中的尺度）
+    # 推理与增强
+    tta: bool = False              # 测试时增强（D4 变换 + 单位圆平均）
+    # 验证阶段保存中间结果
+    val_save_n: int = 5            # 每个进行验证的 epoch 保存的验证样例数量（0 关闭）
+    val_save_dir: str = ""         # 验证样例保存目录（为空则用本次运行的 ckpt 目录）
 
 # -----------------------------------------------------------------------------
 # Utilities
@@ -90,6 +100,10 @@ def parse_args() -> Options:
     parser.add_argument("--w_grad", type=float, default=Options.w_grad)
     parser.add_argument("--w_pseudo", type=float, default=Options.w_pseudo)
     parser.add_argument("--w_res", type=float, default=Options.w_res)
+    parser.add_argument("--use_pseudo_loss", action="store_true", default=Options.use_pseudo_loss,
+                        help="Include pseudocoherence gap in total loss (off by default)")
+    parser.add_argument("--use_residue_loss", action="store_true", default=Options.use_residue_loss,
+                        help="Include residue map gap in total loss (off by default)")
     parser.add_argument("--w_spec", type=float, default=Options.w_spec,
                         help="Weight for spectral band loss to preserve periodic details")
     parser.add_argument("--spec_low", type=float, default=Options.spec_low,
@@ -109,11 +123,21 @@ def parse_args() -> Options:
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
     parser.add_argument("--model_type", choices=["swinir", "monet", "dncnn"], default=Options.model_type)
+    parser.add_argument("--model_alias", type=str, default=Options.model_alias,
+                        help="Custom name for model folder to avoid overwrite, e.g., SwinIR_9.11")
+    parser.add_argument("--resume", action="store_true", default=Options.resume,
+                        help="Resume training from best_model.pth under model dir (default: off)")
+    parser.add_argument("--resume_from", type=str, default=Options.resume_from,
+                        help="Resume from a specific checkpoint path (overrides --resume)")
     parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
     parser.add_argument("--noise_sigma_std", type=float, default=Options.noise_sigma_std,
                         help="Standard deviation for generated noise sigma")
     parser.add_argument("--tta", action="store_true", default=Options.tta,
                         help="Enable test-time augmentation (unit-circle averaging)")
+    parser.add_argument("--val_save_n", type=int, default=Options.val_save_n,
+                        help="Number of validation images to save per evaluated epoch (0=disable)")
+    parser.add_argument("--val_save_dir", type=str, default=Options.val_save_dir,
+                        help="Directory to save validation images (default: run ckpt dir)")
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -268,6 +292,8 @@ class CustomLoss(nn.Module):
         w_spec: float = 0.0,
         spec_low: float = 0.15,
         spec_high: float = 0.5,
+        use_pseudo_loss: bool = False,
+        use_residue_loss: bool = False,
     ) -> None:
         super().__init__()
         self.k_val = k_val
@@ -278,6 +304,8 @@ class CustomLoss(nn.Module):
         self.w_spec = w_spec
         self.spec_low = spec_low
         self.spec_high = spec_high
+        self.use_pseudo_loss = use_pseudo_loss
+        self.use_residue_loss = use_residue_loss
 
         # Fixed convolution modules for derivatives and local sums
         self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
@@ -346,8 +374,8 @@ class CustomLoss(nn.Module):
         total_loss = (
             self.w_pix * pixel
             + self.w_grad * grad
-            + self.w_pseudo * pseudo_gap
-            + self.w_res * res_gap
+            + (self.w_pseudo * pseudo_gap if self.use_pseudo_loss else 0.0)
+            + (self.w_res * res_gap if self.use_residue_loss else 0.0)
             + self.w_spec * spec_loss
         )
 
@@ -427,20 +455,24 @@ class CustomLoss(nn.Module):
         low: float,
         high: float,
     ) -> torch.Tensor:
-        """L1 difference of amplitude spectra within a radial band.
+        """L1 difference of amplitude spectra within a radial band (phase-periodic).
+
+        Computes spectra over complex fields ``exp(i * phase)`` to avoid
+        value-range drift (±2π ambiguity) affecting the loss.
 
         Args:
             out, tgt: (B,1,H,W) phase tensors
             low, high: fractions in [0, 0.5], relative to Nyquist
         """
         B, C, H, W = out.shape
-        # Centered FFT amplitude
-        def amp(x: torch.Tensor) -> torch.Tensor:
-            X = torch.fft.fftshift(torch.fft.fft2(x.squeeze(1), norm="ortho"), dim=(-2, -1))
-            return X.abs()
+        # Centered FFT amplitude over complex unit circle representation
+        def amp_complex(phase: torch.Tensor) -> torch.Tensor:
+            comp = torch.exp(1j * phase.squeeze(1))  # (B,H,W) complex64/complex128
+            X = torch.fft.fftshift(torch.fft.fft2(comp, norm="ortho"), dim=(-2, -1))
+            return X.abs().real  # amplitude is real-valued
 
-        A_o = amp(out)
-        A_t = amp(tgt)
+        A_o = amp_complex(out)
+        A_t = amp_complex(tgt)
 
         # Radial mask
         fy = torch.fft.fftfreq(H, d=1.0).to(out.device)
@@ -455,7 +487,7 @@ class CustomLoss(nn.Module):
         diff = (A_o - A_t).abs() * mask
         # Normalize by number of masked elements to make scale invariant
         denom = mask.sum().clamp_min(1.0)
-        return diff.sum(dim=(1, 2)) .mean() / denom
+        return diff.sum(dim=(1, 2)).mean() / denom
 
 
 
@@ -496,11 +528,20 @@ def train_one_epoch(
 
 
 def evaluate(
-    model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, limit: int | None = None
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: CustomLoss,
+    device: torch.device,
+    limit: int | None = None,
+    save_n: int = 0,
+    save_dir: str | None = None,
+    model_name: str | None = None,
+    filename_prefix: str | None = None,
 ) -> dict:
     model.eval()
     total = {"loss": 0.0, "mse": 0.0, "res": 0.0, "pd": 0.0, "pseudo": 0.0}
     total_count = 0
+    saved_count = 0
     with torch.no_grad():
         for clean, noisy in tqdm(loader, desc="Evaluating", leave=False):
             clean, noisy = clean.to(device), noisy.to(device)
@@ -513,6 +554,24 @@ def evaluate(
             total["res"] += res.item() * bsz
             total["pd"] += pd.item() * bsz
             total["pseudo"] += pseudo.item() * bsz
+
+            # Optionally save a few validation samples per epoch
+            if save_n and save_dir is not None and saved_count < save_n:
+                outputs_wrapped = torch.atan2(torch.sin(outputs), torch.cos(outputs))
+                # Save up to save_n images from this batch
+                for b in range(bsz):
+                    if saved_count >= save_n:
+                        break
+                    from models.utils import save_image_comparison  # local import to avoid circulars
+                    save_image_comparison(
+                        clean[b:b+1], noisy[b:b+1], outputs_wrapped[b:b+1],
+                        saved_count,
+                        model_name or "Model",
+                        save_dir,
+                        append_model=False,
+                        name_prefix=(filename_prefix or ""),
+                    )
+                    saved_count += 1
             if limit is not None and total_count >= limit:
                 break
     return {k: (v / max(total_count, 1)) for k, v in total.items()}
@@ -543,9 +602,12 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
             total_res += res_t.item() * bsz
 
             # Per-sample PSNR/SSIM/RMSE (wrap-aware)
+            # Wrap outputs to principal value for metrics/visualization
+            outputs_wrapped = torch.atan2(torch.sin(outputs), torch.cos(outputs))
+
             for b in range(bsz):
                 clean_np = clean[b, 0].cpu().numpy()
-                out_np = outputs[b, 0].cpu().numpy()
+                out_np = outputs_wrapped[b, 0].cpu().numpy()
                 data_range = 2 * math.pi
                 total_psnr += metrics.peak_signal_noise_ratio(clean_np, out_np, data_range=data_range)
                 total_ssim += metrics.structural_similarity(clean_np, out_np, data_range=data_range)
@@ -557,7 +619,7 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
                     result_base = getattr(opt, "model_dir_run", opt.model_dir)
                     # 直接将 run 目录传给保存函数，避免再次拼接模型名
                     save_image_comparison(
-                        clean[b:b+1], noisy[b:b+1], outputs[b:b+1],
+                        clean[b:b+1], noisy[b:b+1], outputs_wrapped[b:b+1],
                         saved_count, model_name_for_save, result_base,
                         append_model=False,
                     )
@@ -665,6 +727,8 @@ def main() -> None:
         w_spec=opt.w_spec,
         spec_low=opt.spec_low,
         spec_high=opt.spec_high,
+        use_pseudo_loss=opt.use_pseudo_loss,
+        use_residue_loss=opt.use_residue_loss,
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
@@ -676,7 +740,23 @@ def main() -> None:
         anneal_strategy="cos",
     )
     scaler = GradScaler()
-    run_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    default_model_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    if opt.model_alias:
+        run_name = opt.model_alias
+    else:
+        # Auto-generate a daily alias like SwinIR_9.9, and suffix v2, v3 if exists
+        today = time.localtime()
+        date_label = f"{today.tm_mon}.{today.tm_mday}"
+        base_alias = f"{default_model_name}_{date_label}"
+        candidate = base_alias
+        base_path = os.path.join(opt.model_dir, candidate)
+        v = 2
+        while os.path.exists(base_path):
+            candidate = f"{base_alias}v{v}"
+            base_path = os.path.join(opt.model_dir, candidate)
+            v += 1
+        run_name = candidate
+    print(f"本次模型目录名: {run_name}")
     # Avoid TensorBoard runs being overwritten: create unique subdir per run
     ts = time.strftime("%Y%m%d-%H%M%S")
     cfg_tag = (
@@ -699,15 +779,31 @@ def main() -> None:
     no_improve = 0
 
     if opt.mode in {"train", "both"}:
-        # 若已存在同模型的权重，优先加载以便继续训练
-        resume_path = os.path.join(ckpt_dir, "best_model.pth")
-        if os.path.exists(resume_path):
-            try:
-                state = torch.load(resume_path, map_location=device)
-                model.load_state_dict(state, strict=False)
-                print(f"Resumed weights from: {resume_path}")
-            except Exception as e:
-                print(f"Warning: failed to resume weights: {e}")
+        # 恢复策略：优先使用 --resume_from；否则仅当 --resume 指定时，才从默认 best_model 恢复
+        if opt.resume_from:
+            rp = opt.resume_from
+            if os.path.exists(rp):
+                try:
+                    state = torch.load(rp, map_location=device)
+                    model.load_state_dict(state, strict=False)
+                    print(f"Resumed weights from explicit path: {rp}")
+                except Exception as e:
+                    print(f"Warning: failed to resume from --resume_from: {e}")
+            else:
+                print(f"Warning: --resume_from not found: {rp}")
+        elif opt.resume:
+            resume_path = os.path.join(ckpt_dir, "best_model.pth")
+            if os.path.exists(resume_path):
+                try:
+                    state = torch.load(resume_path, map_location=device)
+                    model.load_state_dict(state, strict=False)
+                    print(f"Resumed weights from: {resume_path}")
+                except Exception as e:
+                    print(f"Warning: failed to resume weights: {e}")
+            else:
+                print("Resume requested but no best_model.pth found; starting fresh.")
+        else:
+            print("Start fresh: no resume requested.")
         for epoch in range(opt.nEpochs):
             # Per-epoch seed ensures data changes yet stays reproducible
             epoch_seed = opt.seed + epoch
@@ -740,7 +836,30 @@ def main() -> None:
             do_eval = ((epoch + 1) % opt.eval_interval == 0)
             if do_eval:
                 limit = opt.val_limit if opt.val_limit and opt.val_limit > 0 else None
-                val_metrics = evaluate(model, val_loader, criterion, device, limit)
+                # Save N wrapped validation images per evaluated epoch (configurable)
+                model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                if opt.val_save_n and opt.val_save_n > 0:
+                    # Save directly into the run's checkpoint directory by default (same place as weights/test)
+                    base_dir = opt.val_save_dir if opt.val_save_dir else ckpt_run_dir
+                    os.makedirs(base_dir, exist_ok=True)
+                    val_save_dir = base_dir
+                    save_n = opt.val_save_n
+                    fname_prefix = f"val_e{epoch+1}_"
+                else:
+                    val_save_dir = None
+                    save_n = 0
+                    fname_prefix = None
+                val_metrics = evaluate(
+                    model,
+                    val_loader,
+                    criterion,
+                    device,
+                    limit,
+                    save_n=save_n,
+                    save_dir=val_save_dir,
+                    model_name=model_name_for_save,
+                    filename_prefix=fname_prefix,
+                )
             else:
                 val_metrics = None
 
