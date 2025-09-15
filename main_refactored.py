@@ -138,6 +138,8 @@ def parse_args() -> Options:
                         help="Number of validation images to save per evaluated epoch (0=disable)")
     parser.add_argument("--val_save_dir", type=str, default=Options.val_save_dir,
                         help="Directory to save validation images (default: run ckpt dir)")
+    parser.add_argument("--gpu", type=int, default=None,
+                        help="GPU index to use (e.g., 0). If not set, auto-select the GPU with most free memory.")
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -701,7 +703,8 @@ def main() -> None:
     np.random.seed(opt.seed)
     random.seed(opt.seed)
 
-    selected_device = get_free_gpu()
+    # Allow explicit GPU selection via CLI; otherwise pick the most free GPU
+    selected_device = opt.gpu if getattr(opt, "gpu", None) is not None else get_free_gpu()
     device = torch.device(
         f"cuda:{selected_device}" if torch.cuda.is_available() else "cpu"
     )
