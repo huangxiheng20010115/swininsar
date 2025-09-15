@@ -80,6 +80,7 @@ class Options:
     val_save_n: int = 5            # 每个进行验证的 epoch 保存的验证样例数量（0 关闭）
     val_save_dir: str = ""         # 验证样例保存目录（为空则用本次运行的 ckpt 目录）
 
+
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------
@@ -140,6 +141,7 @@ def parse_args() -> Options:
                         help="Directory to save validation images (default: run ckpt dir)")
     parser.add_argument("--gpu", type=int, default=None,
                         help="GPU index to use (e.g., 0). If not set, auto-select the GPU with most free memory.")
+
     args = parser.parse_args()
     return Options(**vars(args))
 
@@ -174,6 +176,7 @@ def create_dataloaders(opt: Options):
             mode="train",
             noise_sigma_mean=0,
             noise_sigma_std=opt.noise_sigma_std,
+
             transform=train_transform,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
