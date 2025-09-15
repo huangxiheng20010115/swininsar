@@ -34,46 +34,52 @@ warnings.filterwarnings("ignore", category=UserWarning)
 # -----------------------------------------------------------------------------
 @dataclass
 class Options:
-    mode: str = "both"
-    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"
-    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"
-    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"
-    threads: int = 16
-    batchSize: int = 16
-    testBatchSize: int = 8
-    valBatchSize: int = 8
-    nEpochs: int = 10
-    lr: float = 3e-4
-    weight_decay: float = 5e-5
-    w_pix: float = 1.0
-    w_grad: float = 0.5
-    w_pseudo: float = 0.1
-    w_res: float = 0.1
-    # Optional toggles: treat certain terms as losses or metrics-only
-    use_pseudo_loss: bool = False
-    use_residue_loss: bool = False
-    # Spectral detail preservation
-    w_spec: float = 0.0
-    spec_low: float = 0.15  # fraction of Nyquist (radial)
-    spec_high: float = 0.5  # fraction of Nyquist (radial)
-    k_val: int = 3
-    eval_interval: int = 1  # evaluate every N epochs
-    val_limit: int = 0      # limit number of validation images (0=all)
-    deterministic: bool = False
-    seed: int = 123
-    save_interval: int = 1
-    model_dir: str = "savemodel"
-    early_stop_patience: int = 100
-    fixed_noise_dir: str = "data/fixed_noises_datan_0.25"
-    noise_repeats: int = 1
-    model_type: str = "swinir"  # choices: 'swinir', 'monet'
-    noise_mode: str = "uniform"  # choices: 'anisotropic', 'uniform'
-    # Noise configuration
-    noise_sigma_std: float = 0.5
-    # Inference
-    tta: bool = False
-    gpu: int = 0
-
+    mode: str = "both"  # 运行模式：train / test / both
+    traindata_dir: str = "/root/autodl-tmp/datan/train/diff"  # 训练集目录
+    valdata_dir: str = "/root/autodl-tmp/datan/val/diff"      # 验证集目录
+    testdata_dir: str = "/root/autodl-tmp/datan/test/diff"    # 测试集目录
+    threads: int = 16            # DataLoader 线程/进程数
+    batchSize: int = 16          # 训练 batch 大小
+    testBatchSize: int = 8       # 测试 batch 大小
+    valBatchSize: int = 8        # 验证 batch 大小
+    nEpochs: int = 10            # 训练总轮数
+    lr: float = 3e-4             # 初始学习率
+    weight_decay: float = 5e-5   # 权重衰减（L2 正则）
+    w_pix: float = 1.0           # 像素级 Charbonnier（包裹差）损失权重
+    w_grad: float = 0.5          # 相位梯度一致性损失权重
+    w_pseudo: float = 0.1        # 伪相干度差距项权重（若启用计入总损失）
+    w_res: float = 0.1           # 残差（涡旋）图差距项权重（若启用计入总损失）
+    # 是否将某些项计入总损失（否则仅统计为指标）
+    use_pseudo_loss: bool = False  # True 则将伪相干度 gap 计入总损失
+    use_residue_loss: bool = False # True 则将残差图 gap 计入总损失
+    # 频谱细节保留（在 exp(i·phase) 域比较谱幅）
+    w_spec: float = 0.0           # 频谱带通 L1 损失的权重（0 表示关闭）
+    spec_low: float = 0.15        # 频带下界（相对 Nyquist 的比例 0~0.5）
+    spec_high: float = 0.5        # 频带上界（相对 Nyquist 的比例 0~0.5）
+    k_val: int = 3                # 伪相干度窗口大小（k×k 卷积核）
+    eval_interval: int = 1        # 验证间隔：每 N 个 epoch 验证一次
+    val_limit: int = 0            # 验证最多评估的图像数（0 表示全部）
+    deterministic: bool = False   # 是否开启确定性（可复现，可能更慢）
+    seed: int = 123               # 随机种子
+    save_interval: int = 1        # 保存间隔（当前主要用于日志/保留接口）
+    model_dir: str = "savemodel"  # 权重与结果保存的根目录
+    early_stop_patience: int = 100 # 早停耐心值（验证损失无提升的轮数上限）
+    fixed_noise_dir: str = "data/fixed_noises_datan_0.5"  # 固定噪声保存/加载目录
+    noise_repeats: int = 1        # 每张原图生成的噪声副本数量
+    model_type: str = "swinir"    # 模型类型：'swinir' / 'monet' / 'dncnn'
+    model_alias: str = ""          # 自定义模型别名/目录名（为空则用默认，如 'SwinIR'）
+    # 训练恢复控制
+    resume: bool = False            # 是否从已有权重恢复（默认不开启，完全新实验）
+    resume_from: str = ""          # 指定恢复的权重路径（优先级高于 resume）
+    noise_mode: str = "uniform"    # 噪声模式：'anisotropic'（各向异性）/ 'uniform'（均匀）
+    # 噪声配置
+    noise_sigma_std: float = 0.5   # 生成噪声强度的标准差（Rayleigh/高斯混合中的尺度）
+    # 推理与增强
+    tta: bool = False              # 测试时增强（D4 变换 + 单位圆平均）
+    # 验证阶段保存中间结果
+    val_save_n: int = 5            # 每个进行验证的 epoch 保存的验证样例数量（0 关闭）
+    val_save_dir: str = ""         # 验证样例保存目录（为空则用本次运行的 ckpt 目录）
+    gpu: int = 0                # 使用哪个 GPU（0, 1, 2, 3），为空则自动选择
 
 
 # -----------------------------------------------------------------------------
@@ -119,6 +125,12 @@ def parse_args() -> Options:
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
     parser.add_argument("--model_type", choices=["swinir", "monet", "dncnn"], default=Options.model_type)
+    parser.add_argument("--model_alias", type=str, default=Options.model_alias,
+                        help="Custom name for model folder to avoid overwrite, e.g., SwinIR_9.11")
+    parser.add_argument("--resume", action="store_true", default=Options.resume,
+                        help="Resume training from best_model.pth under model dir (default: off)")
+    parser.add_argument("--resume_from", type=str, default=Options.resume_from,
+                        help="Resume from a specific checkpoint path (overrides --resume)")
     parser.add_argument("--noise_mode", choices=["anisotropic", "uniform"], default=Options.noise_mode)
     parser.add_argument("--noise_sigma_std", type=float, default=Options.noise_sigma_std,
                         help="Standard deviation for generated noise sigma")
@@ -522,11 +534,20 @@ def train_one_epoch(
 
 
 def evaluate(
-    model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, limit: int | None = None
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: CustomLoss,
+    device: torch.device,
+    limit: int | None = None,
+    save_n: int = 0,
+    save_dir: str | None = None,
+    model_name: str | None = None,
+    filename_prefix: str | None = None,
 ) -> dict:
     model.eval()
     total = {"loss": 0.0, "mse": 0.0, "res": 0.0, "pd": 0.0, "pseudo": 0.0}
     total_count = 0
+    saved_count = 0
     with torch.no_grad():
         for clean, noisy in tqdm(loader, desc="Evaluating", leave=False):
             clean, noisy = clean.to(device), noisy.to(device)
@@ -539,6 +560,24 @@ def evaluate(
             total["res"] += res.item() * bsz
             total["pd"] += pd.item() * bsz
             total["pseudo"] += pseudo.item() * bsz
+
+            # Optionally save a few validation samples per epoch
+            if save_n and save_dir is not None and saved_count < save_n:
+                outputs_wrapped = torch.atan2(torch.sin(outputs), torch.cos(outputs))
+                # Save up to save_n images from this batch
+                for b in range(bsz):
+                    if saved_count >= save_n:
+                        break
+                    from models.utils import save_image_comparison  # local import to avoid circulars
+                    save_image_comparison(
+                        clean[b:b+1], noisy[b:b+1], outputs_wrapped[b:b+1],
+                        saved_count,
+                        model_name or "Model",
+                        save_dir,
+                        append_model=False,
+                        name_prefix=(filename_prefix or ""),
+                    )
+                    saved_count += 1
             if limit is not None and total_count >= limit:
                 break
     return {k: (v / max(total_count, 1)) for k, v in total.items()}
@@ -668,7 +707,8 @@ def main() -> None:
     np.random.seed(opt.seed)
     random.seed(opt.seed)
 
-    selected_device = get_free_gpu()
+    # Allow explicit GPU selection via CLI; otherwise pick the most free GPU
+    selected_device = opt.gpu if getattr(opt, "gpu", None) is not None else get_free_gpu()
     device = torch.device(
         f"cuda:{selected_device}" if torch.cuda.is_available() else "cpu"
     )
@@ -707,7 +747,23 @@ def main() -> None:
         anneal_strategy="cos",
     )
     scaler = GradScaler()
-    run_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    default_model_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    if opt.model_alias:
+        run_name = opt.model_alias
+    else:
+        # Auto-generate a daily alias like SwinIR_9.9, and suffix v2, v3 if exists
+        today = time.localtime()
+        date_label = f"{today.tm_mon}.{today.tm_mday}"
+        base_alias = f"{default_model_name}_{date_label}"
+        candidate = base_alias
+        base_path = os.path.join(opt.model_dir, candidate)
+        v = 2
+        while os.path.exists(base_path):
+            candidate = f"{base_alias}v{v}"
+            base_path = os.path.join(opt.model_dir, candidate)
+            v += 1
+        run_name = candidate
+    print(f"本次模型目录名: {run_name}")
     # Avoid TensorBoard runs being overwritten: create unique subdir per run
     ts = time.strftime("%Y%m%d-%H%M%S")
     cfg_tag = (
@@ -730,15 +786,31 @@ def main() -> None:
     no_improve = 0
 
     if opt.mode in {"train", "both"}:
-        # 若已存在同模型的权重，优先加载以便继续训练
-        resume_path = os.path.join(ckpt_dir, "best_model.pth")
-        if os.path.exists(resume_path):
-            try:
-                state = torch.load(resume_path, map_location=device)
-                model.load_state_dict(state, strict=False)
-                print(f"Resumed weights from: {resume_path}")
-            except Exception as e:
-                print(f"Warning: failed to resume weights: {e}")
+        # 恢复策略：优先使用 --resume_from；否则仅当 --resume 指定时，才从默认 best_model 恢复
+        if opt.resume_from:
+            rp = opt.resume_from
+            if os.path.exists(rp):
+                try:
+                    state = torch.load(rp, map_location=device)
+                    model.load_state_dict(state, strict=False)
+                    print(f"Resumed weights from explicit path: {rp}")
+                except Exception as e:
+                    print(f"Warning: failed to resume from --resume_from: {e}")
+            else:
+                print(f"Warning: --resume_from not found: {rp}")
+        elif opt.resume:
+            resume_path = os.path.join(ckpt_dir, "best_model.pth")
+            if os.path.exists(resume_path):
+                try:
+                    state = torch.load(resume_path, map_location=device)
+                    model.load_state_dict(state, strict=False)
+                    print(f"Resumed weights from: {resume_path}")
+                except Exception as e:
+                    print(f"Warning: failed to resume weights: {e}")
+            else:
+                print("Resume requested but no best_model.pth found; starting fresh.")
+        else:
+            print("Start fresh: no resume requested.")
         for epoch in range(opt.nEpochs):
             # Per-epoch seed ensures data changes yet stays reproducible
             epoch_seed = opt.seed + epoch
@@ -771,7 +843,30 @@ def main() -> None:
             do_eval = ((epoch + 1) % opt.eval_interval == 0)
             if do_eval:
                 limit = opt.val_limit if opt.val_limit and opt.val_limit > 0 else None
-                val_metrics = evaluate(model, val_loader, criterion, device, limit)
+                # Save N wrapped validation images per evaluated epoch (configurable)
+                model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                if opt.val_save_n and opt.val_save_n > 0:
+                    # Save directly into the run's checkpoint directory by default (same place as weights/test)
+                    base_dir = opt.val_save_dir if opt.val_save_dir else ckpt_run_dir
+                    os.makedirs(base_dir, exist_ok=True)
+                    val_save_dir = base_dir
+                    save_n = opt.val_save_n
+                    fname_prefix = f"val_e{epoch+1}_"
+                else:
+                    val_save_dir = None
+                    save_n = 0
+                    fname_prefix = None
+                val_metrics = evaluate(
+                    model,
+                    val_loader,
+                    criterion,
+                    device,
+                    limit,
+                    save_n=save_n,
+                    save_dir=val_save_dir,
+                    model_name=model_name_for_save,
+                    filename_prefix=fname_prefix,
+                )
             else:
                 val_metrics = None
 
