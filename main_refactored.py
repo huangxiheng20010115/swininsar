@@ -58,6 +58,7 @@ class Options:
     spec_high: float = 0.5        # 频带上界（相对 Nyquist 的比例 0~0.5）
     pix_loss_type: str = "charb"  # 像素项损失类型：charb/l1/l2/huber
     huber_delta: float = 0.01     # Huber 损失的阈值 delta
+    pix_wrap: bool = True         # 像素项是否对差分执行相位缠绕
     k_val: int = 3                # 伪相干度窗口大小（k×k 卷积核）
     eval_interval: int = 1        # 验证间隔：每 N 个 epoch 验证一次
     val_limit: int = 0            # 验证最多评估的图像数（0 表示全部）
@@ -138,6 +139,10 @@ def parse_args() -> Options:
                         help="Pixel loss type: charb (Charbonnier) / l1 / l2 / huber")
     parser.add_argument("--huber_delta", type=float, default=Options.huber_delta,
                         help="Delta for Huber loss when --pix_loss_type=huber")
+    parser.add_argument("--pix_wrap", action="store_true", default=Options.pix_wrap,
+                        help="Wrap phase difference in pixel loss (on by default)")
+    parser.add_argument("--no-pix_wrap", dest="pix_wrap", action="store_false",
+                        help="Disable wrapping of phase difference in pixel loss")
     parser.add_argument("--k_val", type=int, default=Options.k_val)
     parser.add_argument("--eval_interval", type=int, default=Options.eval_interval)
     parser.add_argument("--val_limit", type=int, default=Options.val_limit,
@@ -328,6 +333,7 @@ class CustomLoss(nn.Module):
         use_residue_loss: bool = False,
         pix_loss_type: str = "charb",
         huber_delta: float = 0.01,
+        pix_wrap: bool = True,
     ) -> None:
         super().__init__()
         self.k_val = k_val
@@ -342,6 +348,7 @@ class CustomLoss(nn.Module):
         self.use_residue_loss = use_residue_loss
         self.pix_loss_type = pix_loss_type
         self.huber_delta = huber_delta
+        self.pix_wrap = pix_wrap
 
         # Fixed convolution modules for derivatives and local sums
         self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
@@ -382,8 +389,9 @@ class CustomLoss(nn.Module):
         self.deriv_y.weight.data = self.deriv_y.weight.data.to(dtype=dtype)
         self.pc_conv.weight.data = self.pc_conv.weight.data.to(dtype=dtype)
 
-        # 1) Pixel-level wrap-aware loss (Charbonnier/L1/L2/Huber)
-        phase_diff = self._wrap(outputs - targets)
+        # 1) Pixel-level loss (可选是否缠绕)
+        diff_raw = outputs - targets
+        phase_diff = self._wrap(diff_raw) if self.pix_wrap else diff_raw
         if self.pix_loss_type == "charb":
             pixel = self._charbonnier(phase_diff).mean()
         elif self.pix_loss_type == "l1":
@@ -785,6 +793,7 @@ def main() -> None:
         use_residue_loss=opt.use_residue_loss,
         pix_loss_type=opt.pix_loss_type,
         huber_delta=opt.huber_delta,
+        pix_wrap=opt.pix_wrap,
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
@@ -822,6 +831,7 @@ def main() -> None:
     )
     if opt.pix_loss_type == "huber":
         cfg_tag += f"_hd{opt.huber_delta:g}"
+    cfg_tag += f"_wrap{int(opt.pix_wrap)}"
     run_dir = os.path.join("runs", run_name, f"{ts}_{cfg_tag}")
     os.makedirs(run_dir, exist_ok=True)
     writer = SummaryWriter(run_dir)
