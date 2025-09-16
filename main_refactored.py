@@ -35,9 +35,9 @@ warnings.filterwarnings("ignore", category=UserWarning)
 @dataclass
 class Options:
     mode: str = "both"  # 运行模式：train / test / both
-    traindata_dir: str = "/root/autodl-tmp/datan/train/diff"  # 训练集目录
-    valdata_dir: str = "/root/autodl-tmp/datan/val/diff"      # 验证集目录
-    testdata_dir: str = "/root/autodl-tmp/datan/test/diff"    # 测试集目录
+    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"  # 训练集目录
+    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"      # 验证集目录
+    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"    # 测试集目录
     threads: int = 16            # DataLoader 线程/进程数
     batchSize: int = 16          # 训练 batch 大小
     testBatchSize: int = 8       # 测试 batch 大小
@@ -56,6 +56,8 @@ class Options:
     w_spec: float = 0.0           # 频谱带通 L1 损失的权重（0 表示关闭）
     spec_low: float = 0.15        # 频带下界（相对 Nyquist 的比例 0~0.5）
     spec_high: float = 0.5        # 频带上界（相对 Nyquist 的比例 0~0.5）
+    pix_loss_type: str = "charb"  # 像素项损失类型：charb/l1/l2/huber
+    huber_delta: float = 0.01     # Huber 损失的阈值 delta
     k_val: int = 3                # 伪相干度窗口大小（k×k 卷积核）
     eval_interval: int = 1        # 验证间隔：每 N 个 epoch 验证一次
     val_limit: int = 0            # 验证最多评估的图像数（0 表示全部）
@@ -66,7 +68,7 @@ class Options:
     early_stop_patience: int = 100 # 早停耐心值（验证损失无提升的轮数上限）
     fixed_noise_dir: str = "data/fixed_noises_datan_0.5"  # 固定噪声保存/加载目录
     noise_repeats: int = 1        # 每张原图生成的噪声副本数量
-    model_type: str = "swinir"    # 模型类型：'swinir' / 'monet' / 'dncnn'
+    model_type: str = "swinir"    # 模型类型：'swinir' / 'swinir_light' / 'swinir_small' / 'monet' / 'dncnn'
     model_alias: str = ""          # 自定义模型别名/目录名（为空则用默认，如 'SwinIR'）
     # 训练恢复控制
     resume: bool = False            # 是否从已有权重恢复（默认不开启，完全新实验）
@@ -80,6 +82,26 @@ class Options:
     val_save_n: int = 5            # 每个进行验证的 epoch 保存的验证样例数量（0 关闭）
     val_save_dir: str = ""         # 验证样例保存目录（为空则用本次运行的 ckpt 目录）
     gpu: int = 0                # 使用哪个 GPU（0, 1, 2, 3），为空则自动选择
+
+
+# SwinIR variants defined in this script (only modify here per user request)
+SWINIR_BASE_ARGS = dict(
+    upscale=1,
+    in_chans=1,
+    img_size=64,
+    window_size=8,
+    img_range=1,
+    mlp_ratio=2,
+    upsampler="",
+    resi_connection="1conv",
+    use_checkpoint=True,
+)
+
+SWINIR_VARIANTS = {
+    "swinir": dict(depths=[6, 6, 6, 6], embed_dim=48, num_heads=[6, 6, 6, 6]),
+    "swinir_light": dict(depths=[4, 4, 4, 4], embed_dim=36, num_heads=[6, 6, 6, 6]),
+    "swinir_small": dict(depths=[2, 2, 2, 2], embed_dim=24, num_heads=[3, 3, 3, 3]),
+}
 
 
 # -----------------------------------------------------------------------------
@@ -112,6 +134,10 @@ def parse_args() -> Options:
                         help="Lower bound (0-0.5) of radial frequency band")
     parser.add_argument("--spec_high", type=float, default=Options.spec_high,
                         help="Upper bound (0-0.5) of radial frequency band")
+    parser.add_argument("--pix_loss_type", choices=["charb", "l1", "l2", "huber"], default=Options.pix_loss_type,
+                        help="Pixel loss type: charb (Charbonnier) / l1 / l2 / huber")
+    parser.add_argument("--huber_delta", type=float, default=Options.huber_delta,
+                        help="Delta for Huber loss when --pix_loss_type=huber")
     parser.add_argument("--k_val", type=int, default=Options.k_val)
     parser.add_argument("--eval_interval", type=int, default=Options.eval_interval)
     parser.add_argument("--val_limit", type=int, default=Options.val_limit,
@@ -124,7 +150,7 @@ def parse_args() -> Options:
     parser.add_argument("--early_stop_patience", type=int, default=Options.early_stop_patience)
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
-    parser.add_argument("--model_type", choices=["swinir", "monet", "dncnn"], default=Options.model_type)
+    parser.add_argument("--model_type", choices=["swinir", "swinir_light", "swinir_small", "monet", "dncnn"], default=Options.model_type)
     parser.add_argument("--model_alias", type=str, default=Options.model_alias,
                         help="Custom name for model folder to avoid overwrite, e.g., SwinIR_9.11")
     parser.add_argument("--resume", action="store_true", default=Options.resume,
@@ -234,21 +260,9 @@ def create_dataloaders(opt: Options):
 
 def build_model(device: torch.device, model_type: str) -> nn.Module:
     """Build model by type."""
-    if model_type == "swinir":
-        model = SwinIR(
-            upscale=1,
-            in_chans=1,
-            img_size=64,
-            window_size=8,
-            img_range=1,
-            depths=[6, 6, 6, 6],
-            embed_dim=48,
-            num_heads=[6, 6, 6, 6],
-            mlp_ratio=2,
-            upsampler="",
-            resi_connection="1conv",
-            use_checkpoint=True,
-        )
+    if model_type in SWINIR_VARIANTS:
+        swinir_args = {**SWINIR_BASE_ARGS, **SWINIR_VARIANTS[model_type]}
+        model = SwinIR(**swinir_args)
         return model.to(device)
     elif model_type == "dncnn":
         model = DnCNN(in_nc=1, out_nc=1, nc=64, nb=17, act_mode='L')
@@ -272,6 +286,18 @@ def build_model(device: torch.device, model_type: str) -> nn.Module:
         return model.to(device)
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
+
+
+def get_model_display_name(model_type: str) -> str:
+    """Return a human-readable name for logging/saving."""
+    mapping = {
+        "swinir": "SwinIR",
+        "swinir_light": "SwinIR_Light",
+        "swinir_small": "SwinIR_Small",
+        "dncnn": "DnCNN",
+        "monet": "INSAR-MONet",
+    }
+    return mapping.get(model_type, model_type)
 
 
 # -----------------------------------------------------------------------------
@@ -300,6 +326,8 @@ class CustomLoss(nn.Module):
         spec_high: float = 0.5,
         use_pseudo_loss: bool = False,
         use_residue_loss: bool = False,
+        pix_loss_type: str = "charb",
+        huber_delta: float = 0.01,
     ) -> None:
         super().__init__()
         self.k_val = k_val
@@ -312,6 +340,8 @@ class CustomLoss(nn.Module):
         self.spec_high = spec_high
         self.use_pseudo_loss = use_pseudo_loss
         self.use_residue_loss = use_residue_loss
+        self.pix_loss_type = pix_loss_type
+        self.huber_delta = huber_delta
 
         # Fixed convolution modules for derivatives and local sums
         self.deriv_x = nn.Conv2d(1, 1, kernel_size=(1, 2), padding=(0, 0), bias=False)
@@ -338,6 +368,13 @@ class CustomLoss(nn.Module):
     def _charbonnier(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
         return torch.sqrt(x * x + eps)
 
+    @staticmethod
+    def _huber(x: torch.Tensor, delta: float) -> torch.Tensor:
+        abs_x = x.abs()
+        quad = 0.5 * (x * x)
+        lin = delta * (abs_x - 0.5 * delta)
+        return torch.where(abs_x <= delta, quad, lin)
+
     def forward(self, outputs: torch.Tensor, targets: torch.Tensor):
         # Ensure dtype match for internal fixed convs
         dtype = outputs.dtype
@@ -345,9 +382,19 @@ class CustomLoss(nn.Module):
         self.deriv_y.weight.data = self.deriv_y.weight.data.to(dtype=dtype)
         self.pc_conv.weight.data = self.pc_conv.weight.data.to(dtype=dtype)
 
-        # 1) Pixel-level wrap-aware Charbonnier
+        # 1) Pixel-level wrap-aware loss (Charbonnier/L1/L2/Huber)
         phase_diff = self._wrap(outputs - targets)
-        pixel = self._charbonnier(phase_diff).mean()
+        if self.pix_loss_type == "charb":
+            pixel = self._charbonnier(phase_diff).mean()
+        elif self.pix_loss_type == "l1":
+            pixel = phase_diff.abs().mean()
+        elif self.pix_loss_type == "l2":
+            pixel = (phase_diff * phase_diff).mean()
+        elif self.pix_loss_type == "huber":
+            pixel = self._huber(phase_diff, self.huber_delta).mean()
+        else:
+            # fallback to Charbonnier
+            pixel = self._charbonnier(phase_diff).mean()
 
         # 2) Gradient consistency (x and y)
         dx_o = self._wrap(self.deriv_x(outputs) - self.deriv_x(targets))
@@ -621,7 +668,7 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
                 total_rmse += np.sqrt(np.mean(diff_wrap ** 2))
 
                 if saved_count < 10:
-                    model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                    model_name_for_save = get_model_display_name(opt.model_type)
                     result_base = getattr(opt, "model_dir_run", opt.model_dir)
                     # 直接将 run 目录传给保存函数，避免再次拼接模型名
                     save_image_comparison(
@@ -736,6 +783,8 @@ def main() -> None:
         spec_high=opt.spec_high,
         use_pseudo_loss=opt.use_pseudo_loss,
         use_residue_loss=opt.use_residue_loss,
+        pix_loss_type=opt.pix_loss_type,
+        huber_delta=opt.huber_delta,
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
@@ -747,7 +796,7 @@ def main() -> None:
         anneal_strategy="cos",
     )
     scaler = GradScaler()
-    default_model_name = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+    default_model_name = get_model_display_name(opt.model_type)
     if opt.model_alias:
         run_name = opt.model_alias
     else:
@@ -769,7 +818,10 @@ def main() -> None:
     cfg_tag = (
         f"bs{opt.batchSize}_lr{opt.lr:g}_w{opt.w_pix:g}-{opt.w_grad:g}-{opt.w_pseudo:g}-{opt.w_res:g}-{opt.w_spec:g}"
         f"_k{opt.k_val}_nm{opt.noise_mode}_ns{opt.noise_sigma_std:g}_seed{opt.seed}"
+        f"_pix{opt.pix_loss_type}"
     )
+    if opt.pix_loss_type == "huber":
+        cfg_tag += f"_hd{opt.huber_delta:g}"
     run_dir = os.path.join("runs", run_name, f"{ts}_{cfg_tag}")
     os.makedirs(run_dir, exist_ok=True)
     writer = SummaryWriter(run_dir)
@@ -844,7 +896,7 @@ def main() -> None:
             if do_eval:
                 limit = opt.val_limit if opt.val_limit and opt.val_limit > 0 else None
                 # Save N wrapped validation images per evaluated epoch (configurable)
-                model_name_for_save = "INSAR-MONet" if opt.model_type == "monet" else ("DnCNN" if opt.model_type == "dncnn" else "SwinIR")
+                model_name_for_save = get_model_display_name(opt.model_type)
                 if opt.val_save_n and opt.val_save_n > 0:
                     # Save directly into the run's checkpoint directory by default (same place as weights/test)
                     base_dir = opt.val_save_dir if opt.val_save_dir else ckpt_run_dir
