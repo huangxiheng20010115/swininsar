@@ -35,9 +35,9 @@ warnings.filterwarnings("ignore", category=UserWarning)
 @dataclass
 class Options:
     mode: str = "both"  # 运行模式：train / test / both
-    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"  # 训练集目录
-    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"      # 验证集目录
-    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"    # 测试集目录
+    traindata_dir: str = "/root/autodl-tmp/datan/train/diff"  # 训练集目录
+    valdata_dir: str = "/root/autodl-tmp/datan/val/diff"      # 验证集目录
+    testdata_dir: str = "/root/autodl-tmp/datan/test/diff"    # 测试集目录
     threads: int = 16            # DataLoader 线程/进程数
     batchSize: int = 16          # 训练 batch 大小
     testBatchSize: int = 8       # 测试 batch 大小
@@ -84,7 +84,6 @@ class Options:
     val_save_dir: str = ""         # 验证样例保存目录（为空则用本次运行的 ckpt 目录）
     gpu: int = 0                # 使用哪个 GPU（0, 1, 2, 3），为空则自动选择
 
-
 # SwinIR variants defined in this script (only modify here per user request)
 SWINIR_BASE_ARGS = dict(
     upscale=1,
@@ -103,6 +102,7 @@ SWINIR_VARIANTS = {
     "swinir_light": dict(depths=[4, 4, 4, 4], embed_dim=36, num_heads=[6, 6, 6, 6]),
     "swinir_small": dict(depths=[2, 2, 2, 2], embed_dim=24, num_heads=[3, 3, 3, 3]),
 }
+
 
 
 # -----------------------------------------------------------------------------
