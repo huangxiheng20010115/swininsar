@@ -732,7 +732,7 @@ class SwinIR(nn.Module):
                  drop_rate=0., attn_drop_rate=0., drop_path_rate=0.1,
                  norm_layer=nn.LayerNorm, ape=False, patch_norm=True,
                  use_checkpoint=False, upscale=2, img_range=1., upsampler='', resi_connection='1conv',
-                 **kwargs):
+                 prior_mode: str = "none", **kwargs):
         super(SwinIR, self).__init__()
         num_in_ch = in_chans
         num_out_ch = out_chans
@@ -742,10 +742,16 @@ class SwinIR(nn.Module):
             rgb_mean = (0.4488, 0.4371, 0.4040)
             self.mean = torch.Tensor(rgb_mean).view(1, 3, 1, 1)
         else:
-            self.mean = torch.zeros(1, 1, 1, 1)
+            self.mean = torch.zeros(1, in_chans, 1, 1)
         self.upscale = upscale
         self.upsampler = upsampler
         self.window_size = window_size
+        self.prior_mode = prior_mode
+        if self.prior_mode == "feature" and self.upsampler != '':
+            raise ValueError("Feature prior fusion is only supported for denoising configuration (upsampler='')")
+        if self.prior_mode == "feature":
+            self.prior_conv = nn.Conv2d(1, embed_dim, 3, 1, 1)
+            self.prior_fuse = nn.Conv2d(embed_dim * 2, embed_dim, 1, 1, 0)
 
         #####################################################################################################
         ################################### 1, shallow feature extraction ###################################
@@ -974,27 +980,40 @@ class SwinIR(nn.Module):
         #print(f"After fusion: {x.shape}")  # 输出 shape (B, C, H, W)
 
         return x
-    def forward(self, x):
+    def forward(self, x, prior=None):
         H, W = x.shape[2:]
         x = self.check_image_size(x)
-        
+
+        prior_feat = None
+        if self.prior_mode == "feature":
+            if prior is None:
+                raise ValueError("SwinIR(feature) requires prior tensor, but received None")
+            prior = self.check_image_size(prior)
+            prior = prior.type_as(x)
+
         self.mean = self.mean.type_as(x)
         x = (x - self.mean) * self.img_range
+        if self.prior_mode == "feature":
+            prior_proc = prior * self.img_range
+            prior_feat = self.prior_conv(prior_proc)
 
         if self.upsampler == 'pixelshuffle':
-            # for classical SR
             x = self.conv_first(x)
+            if prior_feat is not None:
+                x = self.prior_fuse(torch.cat([x, prior_feat], dim=1))
             x = self.conv_after_body(self.forward_features(x)) + x
             x = self.conv_before_upsample(x)
             x = self.conv_last(self.upsample(x))
         elif self.upsampler == 'pixelshuffledirect':
-            # for lightweight SR
             x = self.conv_first(x)
+            if prior_feat is not None:
+                x = self.prior_fuse(torch.cat([x, prior_feat], dim=1))
             x = self.conv_after_body(self.forward_features(x)) + x
             x = self.upsample(x)
         elif self.upsampler == 'nearest+conv':
-            # for real-world SR
             x = self.conv_first(x)
+            if prior_feat is not None:
+                x = self.prior_fuse(torch.cat([x, prior_feat], dim=1))
             x = self.conv_after_body(self.forward_features(x)) + x
             x = self.conv_before_upsample(x)
             x = self.lrelu(self.conv_up1(torch.nn.functional.interpolate(x, scale_factor=2, mode='nearest')))
@@ -1002,8 +1021,9 @@ class SwinIR(nn.Module):
                 x = self.lrelu(self.conv_up2(torch.nn.functional.interpolate(x, scale_factor=2, mode='nearest')))
             x = self.conv_last(self.lrelu(self.conv_hr(x)))
         else:
-            # for image denoising and JPEG compression artifact reduction
             x_first = self.conv_first(x)
+            if prior_feat is not None:
+                x_first = self.prior_fuse(torch.cat([x_first, prior_feat], dim=1))
             res = self.conv_after_body(self.forward_features(x_first)) + x_first
             x = x + self.conv_last(res)
 
