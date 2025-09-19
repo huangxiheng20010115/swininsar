@@ -44,9 +44,9 @@ warnings.filterwarnings("ignore", category=UserWarning)
 @dataclass
 class Options:
     mode: str = "both"  # 运行模式：train / test / both
-    traindata_dir: str = "/root/autodl-tmp/datan/train/diff"  # 训练集目录
-    valdata_dir: str = "/root/autodl-tmp/datan/val/diff"      # 验证集目录
-    testdata_dir: str = "/root/autodl-tmp/datan/test/diff"    # 测试集目录
+    traindata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/train/diff"  # 训练集目录
+    valdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/val/diff"      # 验证集目录
+    testdata_dir: str = "/home/huangxiheng/mnt/hxh/insar/datan/test/diff"    # 测试集目录
     threads: int = 16            # DataLoader 线程/进程数
     batchSize: int = 16          # 训练 batch 大小
     testBatchSize: int = 8       # 测试 batch 大小
@@ -65,9 +65,9 @@ class Options:
     prior_mode: str = "none"      # 先验融合策略：none / input / feature
     prior_window: int = 5         # circular mean filter 窗口大小
     w_pix: float = 1.0           # 像素级 Charbonnier（包裹差）损失权重
-    w_grad: float = 0.5          # 相位梯度一致性损失权重
-    w_pseudo: float = 0.1        # 伪相干度差距项权重（若启用计入总损失）
-    w_res: float = 0.1           # 残差（涡旋）图差距项权重（若启用计入总损失）
+    w_grad: float = 0.0          # 相位梯度一致性损失权重
+    w_pseudo: float = 0.0        # 伪相干度差距项权重（若启用计入总损失）
+    w_res: float = 0.0           # 残差（涡旋）图差距项权重（若启用计入总损失）
     # 是否将某些项计入总损失（否则仅统计为指标）
     use_pseudo_loss: bool = False  # True 则将伪相干度 gap 计入总损失
     use_residue_loss: bool = False # True 则将残差图 gap 计入总损失
@@ -75,7 +75,7 @@ class Options:
     w_spec: float = 0.0           # 频谱带通 L1 损失的权重（0 表示关闭）
     spec_low: float = 0.15        # 频带下界（相对 Nyquist 的比例 0~0.5）
     spec_high: float = 0.5        # 频带上界（相对 Nyquist 的比例 0~0.5）
-    pix_loss_type: str = "charb"  # 像素项损失类型：charb/l1/l2/huber
+    pix_loss_type: str = "l1"     # 像素项损失类型：charb/l1/l2/huber
     huber_delta: float = 0.01     # Huber 损失的阈值 delta
     pix_wrap: bool = True         # 像素项是否对差分执行相位缠绕
     k_val: int = 3                # 伪相干度窗口大小（k×k 卷积核）
@@ -88,8 +88,8 @@ class Options:
     early_stop_patience: int = 100 # 早停耐心值（验证损失无提升的轮数上限）
     fixed_noise_dir: str = "data/fixed_noises_datan_0.5"  # 固定噪声保存/加载目录
     noise_repeats: int = 1        # 每张原图生成的噪声副本数量
-    model_type: str = "swinir"    # 模型类型：'swinir' / 'swinir_light' / 'swinir_small' / 'swininsar_small' / 'monet' / 'dncnn'
-    model_alias: str = ""          # 自定义模型别名/目录名（为空则用默认，如 'SwinIR'）
+    model_type: str = "swinir_small"  # 模型类型：'swinir' / 'swinir_light' / 'swinir_small' / 'swininsar_small' / 'monet' / 'dncnn'
+    model_alias: str = "AblatePix_l1_Small"  # 自定义模型别名/目录名（默认使用 'AblatePix_l1_Small'）
     # 训练恢复控制
     resume: bool = False            # 是否从已有权重恢复（默认不开启，完全新实验）
     resume_from: str = ""          # 指定恢复的权重路径（优先级高于 resume）
@@ -136,6 +136,7 @@ SWINIR_VARIANTS = {
     "swinir": dict(depths=[6, 6, 6, 6], embed_dim=48, num_heads=[6, 6, 6, 6]),
     "swinir_light": dict(depths=[4, 4, 4, 4], embed_dim=36, num_heads=[6, 6, 6, 6]),
     "swinir_small": dict(depths=[2, 2, 2, 2], embed_dim=24, num_heads=[3, 3, 3, 3]),
+    "swinir_tiny": dict(depths=[1, 1, 1, 1], embed_dim=16, num_heads=[2, 2, 2, 2]),
 }
 
 SWININSAR_BASE_ARGS = dict(
@@ -151,7 +152,10 @@ SWININSAR_BASE_ARGS = dict(
 )
 
 SWININSAR_VARIANTS = {
-    "swininsar_small": dict(depths=[2, 2, 2, 2], embed_dim=32, num_heads=[4, 4, 4, 4]),
+    "swininsar": dict(depths=[6, 6, 6, 6], embed_dim=48, num_heads=[6, 6, 6, 6]),
+    "swininsar_light": dict(depths=[4, 4, 4, 4], embed_dim=36, num_heads=[6, 6, 6, 6]),
+    "swininsar_small": dict(depths=[2, 2, 2, 2], embed_dim=24, num_heads=[3, 3, 3, 3]),
+    "swininsar_tiny": dict(depths=[1, 1, 1, 1], embed_dim=16, num_heads=[2, 2, 2, 2]),
 }
 
 
@@ -1146,6 +1150,8 @@ def main() -> None:
     best_val = float("inf")
     no_improve = 0
     setattr(opt, "epochs_completed", 0)
+    loaded_weights = False
+    loaded_from_path: str | None = None
 
     if opt.mode in {"train", "both"}:
         # 恢复策略：优先使用 --resume_from；否则仅当 --resume 指定时，才从默认 best_model 恢复
@@ -1156,6 +1162,8 @@ def main() -> None:
                     state = torch.load(rp, map_location=device)
                     model.load_state_dict(state, strict=False)
                     print(f"Resumed weights from explicit path: {rp}")
+                    loaded_weights = True
+                    loaded_from_path = rp
                 except Exception as e:
                     print(f"Warning: failed to resume from --resume_from: {e}")
             else:
@@ -1167,6 +1175,8 @@ def main() -> None:
                     state = torch.load(resume_path, map_location=device)
                     model.load_state_dict(state, strict=False)
                     print(f"Resumed weights from: {resume_path}")
+                    loaded_weights = True
+                    loaded_from_path = resume_path
                 except Exception as e:
                     print(f"Warning: failed to resume weights: {e}")
             else:
@@ -1295,10 +1305,41 @@ def main() -> None:
 
         setattr(opt, "epochs_completed", epochs_completed)
 
+    if opt.mode == "both":
+        # Re-evaluate using the best checkpoint saved during training
+        loaded_weights = False
+        loaded_from_path = None
+
     if opt.mode in {"test", "both"}:
+        if opt.mode == "test" and opt.resume_from and not loaded_weights:
+            rp = opt.resume_from
+            if os.path.exists(rp):
+                try:
+                    state = torch.load(rp, map_location=device)
+                    model.load_state_dict(state, strict=False)
+                    print(f"Loaded test weights from explicit path: {rp}")
+                    loaded_weights = True
+                    loaded_from_path = rp
+                except Exception as e:
+                    print(f"Warning: failed to load --resume_from during test: {e}")
+            else:
+                print(f"Warning: --resume_from not found during test: {rp}")
+
         best_model_path = os.path.join(ckpt_dir, "best_model.pth")
-        if os.path.exists(best_model_path):
-            model.load_state_dict(torch.load(best_model_path, map_location=device))
+        if not loaded_weights and os.path.exists(best_model_path):
+            try:
+                model.load_state_dict(torch.load(best_model_path, map_location=device))
+                print(f"Loaded weights from best_model.pth: {best_model_path}")
+                loaded_weights = True
+                loaded_from_path = best_model_path
+            except Exception as e:
+                print(f"Warning: failed to load best_model.pth: {e}")
+        elif not loaded_weights:
+            print("Warning: No weights were loaded before testing; proceeding with random initialization.")
+
+        if loaded_from_path is not None:
+            print(f"Testing with weights from: {loaded_from_path}")
+
         # 将本次运行的保存目录传递给测试阶段保存图像
         setattr(opt, "model_dir_run", ckpt_run_dir)
         test(model, test_loader, criterion, device, opt, writer)
