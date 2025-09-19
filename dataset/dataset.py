@@ -7,6 +7,7 @@ from torch.utils.data import Dataset
 from torchvision import transforms
 import torchvision.transforms.functional as TF
 import torch
+from scipy.ndimage import uniform_filter
 
 class InsarDataset(Dataset):
     def __init__(
@@ -21,6 +22,8 @@ class InsarDataset(Dataset):
         noise_mode="anisotropic",
         use_fixed_noise=True,
         num_noises: int = 3,
+        return_prior: bool = False,
+        prior_window: int = 5,
     ):
         self.root_dir = os.path.abspath(root_dir)
         self.mode = mode  # train / val / test
@@ -30,6 +33,8 @@ class InsarDataset(Dataset):
         self.local_noise_scale = local_noise_scale
         self.noise_mode = noise_mode
         self.num_noises = num_noises
+        self.return_prior = return_prior
+        self.prior_window = max(int(prior_window), 1)
 
         # **获取所有图像路径**
         self.image_paths = sorted(
@@ -199,11 +204,36 @@ class InsarDataset(Dataset):
         else:
             noisy_phase = self.fixed_noises[idx]
 
+        prior_phase = None
+        if self.return_prior:
+            prior_phase = circular_mean_filter_np(noisy_phase, self.prior_window)
+
         if self.transform:
             clean_phase = self.transform(clean_phase)
-            noisy_phase = self.transform(noisy_phase)
+            noisy_tensor = self.transform(noisy_phase)
+            if prior_phase is not None:
+                prior_tensor = self.transform(prior_phase)
+            else:
+                prior_tensor = None
+        else:
+            clean_phase = torch.from_numpy(clean_phase).unsqueeze(0)
+            noisy_tensor = torch.from_numpy(noisy_phase).unsqueeze(0)
+            prior_tensor = torch.from_numpy(prior_phase).unsqueeze(0) if prior_phase is not None else None
 
-        return clean_phase.float(), noisy_phase.float()  # (1, H, W)
+        if prior_tensor is not None:
+            return clean_phase.float(), noisy_tensor.float(), prior_tensor.float()
+
+        return clean_phase.float(), noisy_tensor.float()  # (1, H, W)
+
+
+def circular_mean_filter_np(phase_image: np.ndarray, window_size: int = 5) -> np.ndarray:
+    """Compute circular mean filtered phase using local mean of unit phasors."""
+    window_size = max(int(window_size), 1)
+    complex_phase = np.exp(1j * phase_image)
+    real_filtered = uniform_filter(complex_phase.real, size=window_size, mode='wrap')
+    imag_filtered = uniform_filter(complex_phase.imag, size=window_size, mode='wrap')
+    filtered = np.angle(real_filtered + 1j * imag_filtered)
+    return filtered.astype(np.float32)
 
 
 def apply_anisotropic_gaussian(mask, sigma_x, sigma_y, angle):

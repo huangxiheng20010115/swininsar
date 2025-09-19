@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import sys
 import time
 import warnings
 from dataclasses import dataclass
@@ -13,7 +14,14 @@ import torch
 import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import OneCycleLR
+from torch.optim.lr_scheduler import (
+    OneCycleLR,
+    CosineAnnealingLR,
+    LinearLR,
+    ConstantLR,
+    SequentialLR,
+    LRScheduler,
+)
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
@@ -21,6 +29,7 @@ from skimage import metrics
 import importlib.util
 from dataset.dataset import InsarDataset, train_transform, test_transform
 from models.network_swinir import SwinIR
+from models.network_swininsar import SwinIR as SwinInSAR
 from models.network_dncnn import DnCNN
 from models.utils import save_image_comparison
 import pynvml
@@ -45,6 +54,16 @@ class Options:
     nEpochs: int = 10            # 训练总轮数
     lr: float = 3e-4             # 初始学习率
     weight_decay: float = 5e-5   # 权重衰减（L2 正则）
+    scheduler: str = "onecycle"  # 学习率调度策略：onecycle / cosine / wsd
+    wsd_warmup_frac: float = 0.1  # WSD：热身阶段占比（基于总步数）
+    wsd_stable_frac: float = 0.4  # WSD：恒定阶段占比（基于总步数）
+    wsd_warmup_start: float = 0.1 # WSD：热身起始学习率相对系数
+    wsd_min_lr_ratio: float = 1e-3 # WSD：衰减阶段的最小 LR = lr * 该系数
+    cosine_warmup_frac: float = 0.1 # Cosine：热身阶段占比
+    cosine_warmup_start: float = 0.1 # Cosine：热身起始 LR 相对系数
+    cosine_min_lr_ratio: float = 1e-3 # Cosine：余弦最低LR比例
+    prior_mode: str = "none"      # 先验融合策略：none / input / feature
+    prior_window: int = 5         # circular mean filter 窗口大小
     w_pix: float = 1.0           # 像素级 Charbonnier（包裹差）损失权重
     w_grad: float = 0.5          # 相位梯度一致性损失权重
     w_pseudo: float = 0.1        # 伪相干度差距项权重（若启用计入总损失）
@@ -69,7 +88,7 @@ class Options:
     early_stop_patience: int = 100 # 早停耐心值（验证损失无提升的轮数上限）
     fixed_noise_dir: str = "data/fixed_noises_datan_0.5"  # 固定噪声保存/加载目录
     noise_repeats: int = 1        # 每张原图生成的噪声副本数量
-    model_type: str = "swinir"    # 模型类型：'swinir' / 'swinir_light' / 'swinir_small' / 'monet' / 'dncnn'
+    model_type: str = "swinir"    # 模型类型：'swinir' / 'swinir_light' / 'swinir_small' / 'swininsar_small' / 'monet' / 'dncnn'
     model_alias: str = ""          # 自定义模型别名/目录名（为空则用默认，如 'SwinIR'）
     # 训练恢复控制
     resume: bool = False            # 是否从已有权重恢复（默认不开启，完全新实验）
@@ -83,6 +102,22 @@ class Options:
     val_save_n: int = 5            # 每个进行验证的 epoch 保存的验证样例数量（0 关闭）
     val_save_dir: str = ""         # 验证样例保存目录（为空则用本次运行的 ckpt 目录）
     gpu: int = 0                # 使用哪个 GPU（0, 1, 2, 3），为空则自动选择
+
+
+class TeeStream:
+    """Duplicate writes to multiple streams (e.g., stdout and log file)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data: str) -> None:
+        for stream in self.streams:
+            stream.write(data)
+
+    def flush(self) -> None:
+        for stream in self.streams:
+            stream.flush()
+
 
 # SwinIR variants defined in this script (only modify here per user request)
 SWINIR_BASE_ARGS = dict(
@@ -103,6 +138,21 @@ SWINIR_VARIANTS = {
     "swinir_small": dict(depths=[2, 2, 2, 2], embed_dim=24, num_heads=[3, 3, 3, 3]),
 }
 
+SWININSAR_BASE_ARGS = dict(
+    upscale=1,
+    in_chans=1,
+    img_size=64,
+    window_size=8,
+    img_range=1,
+    mlp_ratio=2,
+    upsampler="",
+    resi_connection="1conv",
+    use_checkpoint=True,
+)
+
+SWININSAR_VARIANTS = {
+    "swininsar_small": dict(depths=[2, 2, 2, 2], embed_dim=32, num_heads=[4, 4, 4, 4]),
+}
 
 
 # -----------------------------------------------------------------------------
@@ -121,6 +171,19 @@ def parse_args() -> Options:
     parser.add_argument("--nEpochs", type=int, default=Options.nEpochs)
     parser.add_argument("--lr", type=float, default=Options.lr)
     parser.add_argument("--weight_decay", type=float, default=Options.weight_decay)
+    parser.add_argument("--scheduler", choices=["onecycle", "cosine", "wsd"],
+                        default=Options.scheduler)
+    parser.add_argument("--wsd_warmup_frac", type=float, default=Options.wsd_warmup_frac)
+    parser.add_argument("--wsd_stable_frac", type=float, default=Options.wsd_stable_frac)
+    parser.add_argument("--wsd_warmup_start", type=float, default=Options.wsd_warmup_start)
+    parser.add_argument("--wsd_min_lr_ratio", type=float, default=Options.wsd_min_lr_ratio)
+    parser.add_argument("--cosine_warmup_frac", type=float, default=Options.cosine_warmup_frac)
+    parser.add_argument("--cosine_warmup_start", type=float, default=Options.cosine_warmup_start)
+    parser.add_argument("--cosine_min_lr_ratio", type=float, default=Options.cosine_min_lr_ratio)
+    parser.add_argument("--prior_mode", choices=["none", "input", "feature"], default=Options.prior_mode,
+                        help="Circular mean prior fusion strategy: none / input / feature")
+    parser.add_argument("--prior_window", type=int, default=Options.prior_window,
+                        help="Window size for circular mean prior (odd integer recommended)")
     parser.add_argument("--w_pix", type=float, default=Options.w_pix)
     parser.add_argument("--w_grad", type=float, default=Options.w_grad)
     parser.add_argument("--w_pseudo", type=float, default=Options.w_pseudo)
@@ -155,7 +218,7 @@ def parse_args() -> Options:
     parser.add_argument("--early_stop_patience", type=int, default=Options.early_stop_patience)
     parser.add_argument("--fixed_noise_dir", type=str, default=Options.fixed_noise_dir)
     parser.add_argument("--noise_repeats", type=int, default=Options.noise_repeats)
-    parser.add_argument("--model_type", choices=["swinir", "swinir_light", "swinir_small", "monet", "dncnn"], default=Options.model_type)
+    parser.add_argument("--model_type", choices=["swinir", "swinir_light", "swinir_small", "swininsar_small", "monet", "dncnn"], default=Options.model_type)
     parser.add_argument("--model_alias", type=str, default=Options.model_alias,
                         help="Custom name for model folder to avoid overwrite, e.g., SwinIR_9.11")
     parser.add_argument("--resume", action="store_true", default=Options.resume,
@@ -212,6 +275,8 @@ def create_dataloaders(opt: Options):
             transform=train_transform,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
+            return_prior=opt.prior_mode != "none",
+            prior_window=opt.prior_window,
         )
         train_loader = DataLoader(
             train_dataset,
@@ -231,7 +296,8 @@ def create_dataloaders(opt: Options):
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
-
+            return_prior=opt.prior_mode != "none",
+            prior_window=opt.prior_window,
         )
         val_loader = DataLoader(
             val_dataset,
@@ -251,6 +317,8 @@ def create_dataloaders(opt: Options):
             fixed_noise_dir=opt.fixed_noise_dir,
             num_noises=opt.noise_repeats,
             noise_mode=opt.noise_mode,
+            return_prior=opt.prior_mode != "none",
+            prior_window=opt.prior_window,
         )
         test_loader = DataLoader(
             test_dataset,
@@ -263,16 +331,31 @@ def create_dataloaders(opt: Options):
     return train_loader, val_loader, test_loader
 
 
-def build_model(device: torch.device, model_type: str) -> nn.Module:
-    """Build model by type."""
+def build_model(device: torch.device, opt: Options) -> nn.Module:
+    """Build model by type, with optional prior integration."""
+    model_type = opt.model_type
     if model_type in SWINIR_VARIANTS:
         swinir_args = {**SWINIR_BASE_ARGS, **SWINIR_VARIANTS[model_type]}
+        in_chans = 1 if opt.prior_mode != "input" else 2
+        swinir_args["in_chans"] = in_chans
+        swinir_args["prior_mode"] = opt.prior_mode
         model = SwinIR(**swinir_args)
         return model.to(device)
+    if model_type in SWININSAR_VARIANTS:
+        swin_args = {**SWININSAR_BASE_ARGS, **SWININSAR_VARIANTS[model_type]}
+        in_chans = 1 if opt.prior_mode != "input" else 2
+        swin_args["in_chans"] = in_chans
+        swin_args["prior_mode"] = opt.prior_mode
+        model = SwinInSAR(**swin_args)
+        return model.to(device)
     elif model_type == "dncnn":
+        if opt.prior_mode != "none":
+            raise ValueError("DnCNN currently does not support circular prior integration")
         model = DnCNN(in_nc=1, out_nc=1, nc=64, nb=17, act_mode='L')
         return model.to(device)
     elif model_type == "monet":
+        if opt.prior_mode != "none":
+            raise ValueError("INSAR-MONet currently does not support circular prior integration")
         # 使用项目内的 INSAR-MONet 结构文件
         monet_dir = "/home/huangxiheng/vscode/swininsar/models"
         model_py = os.path.join(monet_dir, "INSAR-MONet.py")
@@ -299,10 +382,99 @@ def get_model_display_name(model_type: str) -> str:
         "swinir": "SwinIR",
         "swinir_light": "SwinIR_Light",
         "swinir_small": "SwinIR_Small",
+        "swininsar_small": "SwinInSAR_Small",
         "dncnn": "DnCNN",
         "monet": "INSAR-MONet",
     }
     return mapping.get(model_type, model_type)
+
+
+def build_scheduler(opt: Options, optimizer: AdamW, steps_per_epoch: int) -> LRScheduler | None:
+    """Create the requested learning-rate scheduler."""
+    if steps_per_epoch <= 0:
+        raise ValueError("steps_per_epoch must be positive to build a scheduler")
+
+    total_steps = max(steps_per_epoch * max(opt.nEpochs, 1), 1)
+
+    if opt.scheduler == "onecycle":
+        return OneCycleLR(
+            optimizer,
+            max_lr=opt.lr,
+            steps_per_epoch=steps_per_epoch,
+            epochs=opt.nEpochs,
+            anneal_strategy="cos",
+        )
+
+    if opt.scheduler == "cosine":
+        warmup_steps = int(total_steps * opt.cosine_warmup_frac)
+        warmup_steps = min(warmup_steps, max(total_steps - 1, 0))
+        decay_steps = max(total_steps - warmup_steps, 1)
+
+        cosine = CosineAnnealingLR(
+            optimizer,
+            T_max=decay_steps,
+            eta_min=opt.lr * opt.cosine_min_lr_ratio,
+        )
+
+        if warmup_steps > 0:
+            warmup = LinearLR(
+                optimizer,
+                start_factor=min(max(opt.cosine_warmup_start, 1e-6), 1.0),
+                end_factor=1.0,
+                total_iters=warmup_steps,
+            )
+            return SequentialLR(optimizer, [warmup, cosine], milestones=[warmup_steps])
+        return cosine
+
+    if opt.scheduler == "wsd":
+        warmup_steps = int(total_steps * opt.wsd_warmup_frac)
+        warmup_steps = min(warmup_steps, max(total_steps - 1, 0))
+        remaining = max(total_steps - warmup_steps, 1)
+
+        stable_steps = int(total_steps * opt.wsd_stable_frac)
+        stable_steps = min(stable_steps, max(remaining - 1, 0))
+        decay_steps = max(total_steps - warmup_steps - stable_steps, 1)
+
+        schedulers = []
+        milestones = []
+        cumulative = 0
+
+        if warmup_steps > 0:
+            schedulers.append(
+                LinearLR(
+                    optimizer,
+                    start_factor=min(max(opt.wsd_warmup_start, 1e-6), 1.0),
+                    end_factor=1.0,
+                    total_iters=warmup_steps,
+                )
+            )
+            cumulative += warmup_steps
+            milestones.append(cumulative)
+
+        if stable_steps > 0:
+            schedulers.append(
+                ConstantLR(
+                    optimizer,
+                    factor=1.0,
+                    total_iters=stable_steps,
+                )
+            )
+            cumulative += stable_steps
+            milestones.append(cumulative)
+
+        decay_scheduler = CosineAnnealingLR(
+            optimizer,
+            T_max=decay_steps,
+            eta_min=opt.lr * opt.wsd_min_lr_ratio,
+        )
+        schedulers.append(decay_scheduler)
+
+        if len(schedulers) == 1:
+            return schedulers[0]
+
+        return SequentialLR(optimizer, schedulers, milestones=milestones)
+
+    return None
 
 
 # -----------------------------------------------------------------------------
@@ -560,17 +732,39 @@ def train_one_epoch(
     loader: DataLoader,
     criterion: CustomLoss,
     optimizer: AdamW,
-    scheduler: OneCycleLR | None,
+    scheduler: LRScheduler | None,
     scaler: GradScaler,
     device: torch.device,
+    prior_mode: str = "none",
 ) -> dict:
     model.train()
     total = {"loss": 0.0, "mse": 0.0, "res": 0.0, "pd": 0.0, "pseudo": 0.0}
-    for clean, noisy in tqdm(loader, desc="Training", leave=False):
-        clean, noisy = clean.to(device), noisy.to(device)
+    for batch in tqdm(loader, desc="Training", leave=False):
+        if isinstance(batch, (list, tuple)):
+            if len(batch) == 3:
+                clean, noisy, prior = batch
+            elif len(batch) == 2:
+                clean, noisy = batch
+                prior = None
+            else:
+                raise ValueError("Unexpected number of elements in batch")
+        else:
+            raise ValueError("DataLoader must return tuple/list")
+
+        clean = clean.to(device)
+        noisy = noisy.to(device)
+        prior_tensor = prior.to(device) if prior is not None else None
+        if prior_mode != "none" and prior_tensor is None:
+            raise ValueError(f"Prior mode '{prior_mode}' requires prior tensor from dataloader")
         optimizer.zero_grad()
         with autocast(device_type="cuda", dtype=torch.float16):
-            outputs = model(noisy)
+            if prior_mode == "input":
+                model_input = torch.cat([noisy, prior_tensor], dim=1)
+                outputs = model(model_input)
+            elif prior_mode == "feature":
+                outputs = model(noisy, prior=prior_tensor)
+            else:
+                outputs = model(noisy)
             loss, mse, res, pd, pseudo = criterion(outputs, clean)
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
@@ -598,15 +792,48 @@ def evaluate(
     save_dir: str | None = None,
     model_name: str | None = None,
     filename_prefix: str | None = None,
+    prior_mode: str = "none",
 ) -> dict:
     model.eval()
-    total = {"loss": 0.0, "mse": 0.0, "res": 0.0, "pd": 0.0, "pseudo": 0.0}
+    total = {
+        "loss": 0.0,
+        "mse": 0.0,
+        "res": 0.0,
+        "pd": 0.0,
+        "pseudo": 0.0,
+        "psnr": 0.0,
+        "ssim": 0.0,
+        "rmse": 0.0,
+    }
     total_count = 0
     saved_count = 0
     with torch.no_grad():
-        for clean, noisy in tqdm(loader, desc="Evaluating", leave=False):
-            clean, noisy = clean.to(device), noisy.to(device)
-            outputs = model(noisy)
+        for batch in tqdm(loader, desc="Evaluating", leave=False):
+            if isinstance(batch, (list, tuple)):
+                if len(batch) == 3:
+                    clean, noisy, prior = batch
+                elif len(batch) == 2:
+                    clean, noisy = batch
+                    prior = None
+                else:
+                    raise ValueError("Unexpected number of elements in batch")
+            else:
+                raise ValueError("DataLoader must return tuple/list")
+
+            clean = clean.to(device)
+            noisy = noisy.to(device)
+            prior_tensor = prior.to(device) if prior is not None else None
+            if prior_mode != "none" and prior_tensor is None:
+                raise ValueError(f"Prior mode '{prior_mode}' requires prior tensor from dataloader")
+
+            if prior_mode == "input":
+                model_input = torch.cat([noisy, prior_tensor], dim=1)
+                outputs = model(model_input)
+            elif prior_mode == "feature":
+                outputs = model(noisy, prior=prior_tensor)
+            else:
+                outputs = model(noisy)
+            outputs_wrapped = torch.atan2(torch.sin(outputs), torch.cos(outputs))
             loss, mse, res, pd, pseudo = criterion(outputs, clean)
             bsz = clean.size(0)
             total_count += bsz
@@ -616,9 +843,18 @@ def evaluate(
             total["pd"] += pd.item() * bsz
             total["pseudo"] += pseudo.item() * bsz
 
+            # Per-image perceptual metrics for reporting
+            for b in range(bsz):
+                clean_np = clean[b, 0].detach().cpu().numpy()
+                out_np = outputs_wrapped[b, 0].detach().cpu().numpy()
+                data_range = 2 * math.pi
+                total["psnr"] += metrics.peak_signal_noise_ratio(clean_np, out_np, data_range=data_range)
+                total["ssim"] += metrics.structural_similarity(clean_np, out_np, data_range=data_range)
+                diff_wrap = np.angle(np.exp(1j * (clean_np - out_np)))
+                total["rmse"] += np.sqrt(np.mean(diff_wrap ** 2))
+
             # Optionally save a few validation samples per epoch
             if save_n and save_dir is not None and saved_count < save_n:
-                outputs_wrapped = torch.atan2(torch.sin(outputs), torch.cos(outputs))
                 # Save up to save_n images from this batch
                 for b in range(bsz):
                     if saved_count >= save_n:
@@ -638,7 +874,14 @@ def evaluate(
     return {k: (v / max(total_count, 1)) for k, v in total.items()}
 
 
-def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: torch.device, opt: Options) -> None:
+def test(
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: CustomLoss,
+    device: torch.device,
+    opt: Options,
+    writer: SummaryWriter | None = None,
+) -> None:
     model.eval()
     start_time = time.time()
     total_loss = total_psnr = total_ssim = 0.0
@@ -646,12 +889,34 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
     total_count = 0
     saved_count = 0
     with torch.no_grad():
-        for i, (clean, noisy) in enumerate(tqdm(loader, desc="Testing", unit="batch")):
-            clean, noisy = clean.to(device), noisy.to(device)
-            if opt.tta:
-                outputs = tta_infer(model, noisy)
+        for i, batch in enumerate(tqdm(loader, desc="Testing", unit="batch")):
+            if isinstance(batch, (list, tuple)):
+                if len(batch) == 3:
+                    clean, noisy, prior = batch
+                elif len(batch) == 2:
+                    clean, noisy = batch
+                    prior = None
+                else:
+                    raise ValueError("Unexpected number of elements in batch")
             else:
-                outputs = model(noisy)
+                raise ValueError("DataLoader must return tuple/list")
+
+            clean = clean.to(device)
+            noisy = noisy.to(device)
+            prior_tensor = prior.to(device) if prior is not None else None
+            if opt.prior_mode != "none" and prior_tensor is None:
+                raise ValueError(f"Prior mode '{opt.prior_mode}' requires prior tensor from dataloader")
+
+            if opt.tta:
+                outputs = tta_infer(model, noisy, prior_tensor, opt.prior_mode)
+            else:
+                if opt.prior_mode == "input":
+                    model_input = torch.cat([noisy, prior_tensor], dim=1)
+                    outputs = model(model_input)
+                elif opt.prior_mode == "feature":
+                    outputs = model(noisy, prior=prior_tensor)
+                else:
+                    outputs = model(noisy)
             loss, _, res_t, pd_t, pseudo_t = criterion(outputs, clean)
 
             bsz = clean.size(0)
@@ -698,6 +963,16 @@ def test(model: nn.Module, loader: DataLoader, criterion: CustomLoss, device: to
     elapsed = time.time() - start_time
     avg_time = elapsed / max(total_count, 1)
 
+    if writer is not None:
+        global_step = getattr(opt, "epochs_completed", opt.nEpochs)
+        writer.add_scalar("Test/Loss", avg_loss, global_step)
+        writer.add_scalar("Test/PSNR", avg_psnr, global_step)
+        writer.add_scalar("Test/SSIM", avg_ssim, global_step)
+        writer.add_scalar("Test/RMSE", avg_rmse, global_step)
+        writer.add_scalar("Test/PD", avg_pd, global_step)
+        writer.add_scalar("Test/Pseudo", avg_pseudo, global_step)
+        writer.add_scalar("Test/Res", avg_res, global_step)
+
     print("\n===== Test Metrics =====")
     print(
         f"Loss: {avg_loss:.4f}, PSNR: {avg_psnr:.2f}, SSIM: {avg_ssim:.4f}, RMSE: {avg_rmse:.4f}"
@@ -729,7 +1004,12 @@ def _invert_aug(x: torch.Tensor, k: int) -> torch.Tensor:
 
 
 @torch.no_grad()
-def tta_infer(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def tta_infer(
+    model: nn.Module,
+    x: torch.Tensor,
+    prior: torch.Tensor | None = None,
+    prior_mode: str = "none",
+) -> torch.Tensor:
     """8-way TTA with unit-circle averaging for wrapped phase.
 
     Args:
@@ -741,7 +1021,18 @@ def tta_infer(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
     preds_cos = []
     for k in range(8):
         xa = _apply_aug(x, k)
-        ya = model(xa)
+        if prior_mode == "input":
+            if prior is None:
+                raise ValueError("Prior tensor required for input fusion during TTA")
+            pa = _apply_aug(prior, k)
+            ya = model(torch.cat([xa, pa], dim=1))
+        elif prior_mode == "feature":
+            if prior is None:
+                raise ValueError("Prior tensor required for feature fusion during TTA")
+            pa = _apply_aug(prior, k)
+            ya = model(xa, prior=pa)
+        else:
+            ya = model(xa)
         ya = _invert_aug(ya, k)
         preds_sin.append(torch.sin(ya))
         preds_cos.append(torch.cos(ya))
@@ -762,12 +1053,16 @@ def main() -> None:
     np.random.seed(opt.seed)
     random.seed(opt.seed)
 
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+    log_fp = None
+
     # Allow explicit GPU selection via CLI; otherwise pick the most free GPU
     selected_device = opt.gpu if getattr(opt, "gpu", None) is not None else get_free_gpu()
     device = torch.device(
         f"cuda:{selected_device}" if torch.cuda.is_available() else "cpu"
     )
-    model = build_model(device, opt.model_type)
+    model = build_model(device, opt)
 
     train_loader, val_loader, test_loader = create_dataloaders(opt)
 
@@ -797,13 +1092,7 @@ def main() -> None:
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=opt.lr, weight_decay=opt.weight_decay)
     steps_per_epoch = len(train_loader) if train_loader is not None else 1
-    scheduler = OneCycleLR(
-        optimizer,
-        max_lr=opt.lr,
-        steps_per_epoch=steps_per_epoch,
-        epochs=opt.nEpochs,
-        anneal_strategy="cos",
-    )
+    scheduler = build_scheduler(opt, optimizer, steps_per_epoch)
     scaler = GradScaler()
     default_model_name = get_model_display_name(opt.model_type)
     if opt.model_alias:
@@ -821,7 +1110,6 @@ def main() -> None:
             base_path = os.path.join(opt.model_dir, candidate)
             v += 1
         run_name = candidate
-    print(f"本次模型目录名: {run_name}")
     # Avoid TensorBoard runs being overwritten: create unique subdir per run
     ts = time.strftime("%Y%m%d-%H%M%S")
     cfg_tag = (
@@ -832,20 +1120,32 @@ def main() -> None:
     if opt.pix_loss_type == "huber":
         cfg_tag += f"_hd{opt.huber_delta:g}"
     cfg_tag += f"_wrap{int(opt.pix_wrap)}"
+    cfg_tag += f"_prior{opt.prior_mode}"
+    if opt.prior_mode != "none":
+        cfg_tag += f"_pw{opt.prior_window}"
     run_dir = os.path.join("runs", run_name, f"{ts}_{cfg_tag}")
     os.makedirs(run_dir, exist_ok=True)
     writer = SummaryWriter(run_dir)
-    print(f"TensorBoard logdir: {run_dir}")
     # 按模型名分目录存放权重，避免不同模型互相覆盖 + 进一步区分每次运行
     ckpt_dir = os.path.join(opt.model_dir, run_name)
     ckpt_run_dir = os.path.join(ckpt_dir, f"{ts}_{cfg_tag}")
     os.makedirs(ckpt_dir, exist_ok=True)
     os.makedirs(ckpt_run_dir, exist_ok=True)
+    log_file = os.path.join(ckpt_run_dir, "terminal.log")
+    log_fp = open(log_file, "a", buffering=1)
+    sys.stdout = TeeStream(original_stdout, log_fp)
+    sys.stderr = TeeStream(original_stderr, log_fp)
+    print(f"Using LR scheduler: {opt.scheduler}")
+    print(f"Circular prior mode: {opt.prior_mode}")
+    print(f"本次模型目录名: {run_name}")
+    print(f"TensorBoard logdir: {run_dir}")
     print(f"Checkpoint dir (base): {ckpt_dir}")
     print(f"Checkpoint dir (run):  {ckpt_run_dir}")
+    print(f"Terminal output is being logged to: {log_file}")
 
     best_val = float("inf")
     no_improve = 0
+    setattr(opt, "epochs_completed", 0)
 
     if opt.mode in {"train", "both"}:
         # 恢复策略：优先使用 --resume_from；否则仅当 --resume 指定时，才从默认 best_model 恢复
@@ -873,6 +1173,7 @@ def main() -> None:
                 print("Resume requested but no best_model.pth found; starting fresh.")
         else:
             print("Start fresh: no resume requested.")
+        epochs_completed = 0
         for epoch in range(opt.nEpochs):
             # Per-epoch seed ensures data changes yet stays reproducible
             epoch_seed = opt.seed + epoch
@@ -899,8 +1200,9 @@ def main() -> None:
                 worker_init_fn=_seed_worker,
             )
             train_metrics = train_one_epoch(
-                model, train_loader, criterion, optimizer, scheduler, scaler, device
+                model, train_loader, criterion, optimizer, scheduler, scaler, device, opt.prior_mode
             )
+            epochs_completed = epoch + 1
             # Conditional evaluation to speed up iteration
             do_eval = ((epoch + 1) % opt.eval_interval == 0)
             if do_eval:
@@ -928,6 +1230,7 @@ def main() -> None:
                     save_dir=val_save_dir,
                     model_name=model_name_for_save,
                     filename_prefix=fname_prefix,
+                    prior_mode=opt.prior_mode,
                 )
             else:
                 val_metrics = None
@@ -946,6 +1249,12 @@ def main() -> None:
                 writer.add_scalar("PD/val", val_metrics["pd"], epoch)
                 writer.add_scalar("Pseudo/val", val_metrics["pseudo"], epoch)
                 writer.add_scalar("Res/val", val_metrics["res"], epoch)
+                writer.add_scalar("PSNR/val", val_metrics["psnr"], epoch)
+                writer.add_scalar("SSIM/val", val_metrics["ssim"], epoch)
+                writer.add_scalar("RMSE/val", val_metrics["rmse"], epoch)
+            # Track the learning rate being used at the end of this epoch
+            current_lr = optimizer.param_groups[0]["lr"]
+            writer.add_scalar("LR/epoch", current_lr, epoch)
             # Console print with detailed breakdown
             if val_metrics is not None:
                 print(
@@ -954,7 +1263,8 @@ def main() -> None:
                         f"Train: Loss {train_metrics['loss']:.4f}, MSE {train_metrics['mse']:.4f}, PD {train_metrics['pd']:.4f}, "
                         f"Pseudo {train_metrics['pseudo']:.4f}, Res {train_metrics['res']:.4f} \n"
                         f"Val: Loss {val_metrics['loss']:.4f}, MSE {val_metrics['mse']:.4f}, PD {val_metrics['pd']:.4f}, "
-                        f"Pseudo {val_metrics['pseudo']:.4f}, Res {val_metrics['res']:.4f}"
+                        f"Pseudo {val_metrics['pseudo']:.4f}, Res {val_metrics['res']:.4f}, "
+                        f"PSNR {val_metrics['psnr']:.2f}, SSIM {val_metrics['ssim']:.4f}, RMSE {val_metrics['rmse']:.4f}"
                     )
                 )
             else:
@@ -970,9 +1280,8 @@ def main() -> None:
             if val_metrics is not None:
                 if val_metrics["loss"] < best_val:
                     best_val = val_metrics["loss"]
-                    # 保存到基目录（用于继续训练）和本次运行目录（用于区分不同实验）
+                    # 保存到基目录（用于继续训练）
                     torch.save(model.state_dict(), os.path.join(ckpt_dir, "best_model.pth"))
-                    torch.save(model.state_dict(), os.path.join(ckpt_run_dir, "best_model.pth"))
                     no_improve = 0
                 else:
                     no_improve += 1
@@ -980,15 +1289,25 @@ def main() -> None:
                         print("Early stopping triggered")
                         break
 
+            # 保存当前轮次的权重快照（保存在 run 目录下）
+            epoch_ckpt_path = os.path.join(ckpt_run_dir, f"epoch{epoch+1:03d}.pth")
+            torch.save(model.state_dict(), epoch_ckpt_path)
+
+        setattr(opt, "epochs_completed", epochs_completed)
+
     if opt.mode in {"test", "both"}:
         best_model_path = os.path.join(ckpt_dir, "best_model.pth")
         if os.path.exists(best_model_path):
             model.load_state_dict(torch.load(best_model_path, map_location=device))
         # 将本次运行的保存目录传递给测试阶段保存图像
         setattr(opt, "model_dir_run", ckpt_run_dir)
-        test(model, test_loader, criterion, device, opt)
+        test(model, test_loader, criterion, device, opt, writer)
 
     writer.close()
+    if log_fp is not None:
+        sys.stdout = original_stdout
+        sys.stderr = original_stderr
+        log_fp.close()
 
 
 if __name__ == "__main__":
